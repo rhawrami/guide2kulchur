@@ -35,9 +35,17 @@ class ToolTests(unittest.TestCase):
             sitemap_url('https://example.invalid/sitemap.xml')
 
     def test_discovery_preview_is_offline_and_writes_nothing(self):
-        with patch('scripts.collection.discover.discover') as live, redirect_stdout(io.StringIO()):
-            self.assertEqual(discovery_main(['genres', '--genre', 'fiction', '--output', '/unused/seeds.json']), 0)
-            live.assert_not_called()
+        previews = [['genres', '--genre', 'fiction', '--output', '/unused/seeds.json'],
+                    ['sitemap', '--kind', 'author', '--output', '/unused/new.txt.gz'],
+                    ['cards', '--top-authors', '10', '--output', '/unused/cards.json']]
+        with patch('scripts.collection.discover.Client') as client, patch('scripts.collection.discover.database') as db, \
+                redirect_stdout(io.StringIO()):
+            for argv in previews:
+                with self.subTest(mode=argv[0]):
+                    self.assertEqual(discovery_main(argv), 0)
+            client.assert_not_called()
+            db.assert_not_called()
+        self.assertFalse(Path('/unused').exists())
 
     def test_wikidata_dates_and_mapping(self):
         self.assertEqual(pg_date('-0044-03-15T00:00:00Z'), '0044-03-15 BC')
