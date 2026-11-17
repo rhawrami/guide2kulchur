@@ -1,7 +1,7 @@
 """Paced persistent HTTP; challenges stop a run rather than blacklist records."""
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import time
@@ -15,11 +15,35 @@ from guide2kulchur.engineer.simpullers import _parse_sim_books_page, _parse_sim_
 from guide2kulchur.privateer.recruits import _rand_headers
 
 
+# Per-kind minimum wait before resuming after a challenge. Book pages stayed challenged
+# for 15-25+ minutes in Nov 2026 trials; authors/users were never challenged. CLI-overridable.
+DEFAULT_CHALLENGE_COOLDOWN = {'book': 3600, 'author': 900, 'user': 900}
+# Response metadata that helps distinguish edge/WAF/origin behavior. No cookie values.
+DIAGNOSTIC_HEADERS = ('server', 'via', 'x-cache', 'x-amz-cf-pop', 'age', 'cache-control',
+                      'content-type', 'x-amzn-waf-action', 'retry-after')
+
+
+def response_diagnostics(response):
+    """Sanitized response metadata: selected headers and Set-Cookie NAMES only."""
+    headers = getattr(response, 'headers', None) or {}
+    lowered = {str(key).lower(): value for key, value in headers.items()}
+    cookies = getattr(response, 'cookies', None)
+    url = getattr(response, 'url', None)
+    return {
+        'status': getattr(response, 'status', None),
+        'path': urlparse(str(url)).path if url else None,
+        'redirects': len(getattr(response, 'history', None) or ()),
+        'headers': {name: lowered[name] for name in DIAGNOSTIC_HEADERS if name in lowered},
+        'set_cookie_names': sorted(cookies.keys()) if cookies else [],
+    }
+
+
 @dataclass
 class ResponseError(Exception):
     status: int
     blocked: bool = False
     retry_after: str | None = None
+    diagnostics: dict | None = field(default=None, compare=False)
 
     def __str__(self):
         return f'HTTP {self.status}' + (' challenge/access restriction/rate limit; stop and review before resuming' if self.blocked else '')
@@ -67,13 +91,16 @@ class CheckedSession:
             raise
         async with self.client.session.get(url, **kwargs) as response:
             text = await response.text(errors='replace')
+            self.client.last_diagnostics = response_diagnostics(response)
             try:
                 check_response(response.status, response.headers, text, getattr(response, 'url', None))
             except ResponseError as exc:
+                exc.diagnostics = self.client.last_diagnostics
                 self.error = exc
                 if exc.blocked:
                     self.client.blocked = exc
                 raise
+            self.client.last_ok_diagnostics = self.client.last_diagnostics
             yield response
 
 
@@ -85,6 +112,7 @@ class Client:
         if user_agent:
             self.headers['User-Agent'] = user_agent
         self.blocked = None
+        self.last_diagnostics = self.last_ok_diagnostics = None
         self.lock = asyncio.Lock()
         self.next_request = 0
 

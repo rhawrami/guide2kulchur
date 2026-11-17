@@ -10,7 +10,8 @@ import psycopg
 
 from .activity import activity_policy
 from .common import add_database, add_mode, database, nonnegative, positive
-from .runner import load_checkpoint, pending, run
+from .http import DEFAULT_CHALLENGE_COOLDOWN
+from .runner import cooldown_remaining, load_checkpoint, pending, run
 from .sources import SOURCES, discover, file_ids, missing_ids, similar_ids
 
 
@@ -43,6 +44,16 @@ def parser():
         cmd.add_argument('--attempts', type=positive, default=2, help='bounded retries for network/5xx errors, never challenges')
         cmd.add_argument('--timeout', type=positive, default=30)
         cmd.add_argument('--backoff', type=nonnegative, default=15)
+        cmd.add_argument('--challenge-cooldown', type=nonnegative,
+                         help='minimum seconds to wait after a challenge before --resume is allowed '
+                              f'(default: {DEFAULT_CHALLENGE_COOLDOWN["book"]} for books, '
+                              f'{DEFAULT_CHALLENGE_COOLDOWN["author"]} for authors/users)')
+        cmd.add_argument('--ignore-cooldown', action='store_true',
+                         help='explicitly resume before the recorded cooldown has elapsed')
+        if name == 'collect':
+            cmd.add_argument('--published-since', type=date.fromisoformat,
+                             help='books only: insert only records first published on/after this date; '
+                                  'unknown dates are held as "review", never inserted')
         cmd.add_argument('--user-agent', help='explicit profile override; default: one existing randomized profile per session')
         cmd.add_argument('--checkpoint', type=Path, help='new checkpoint path (default: logs/runs/<run-id>/checkpoint.json)')
         add_database(cmd)
@@ -68,6 +79,10 @@ def main(argv=None):
         cli.error('--source-after must be a source ID')
     if args.active_since and not (getattr(args, 'source', '') or '').startswith('user-'):
         cli.error('--active-since requires a user-* discovery source')
+    if getattr(args, 'published_since', None) and args.kind != 'book':
+        cli.error('--published-since applies to books')
+    if args.ignore_cooldown and not args.resume:
+        cli.error('--ignore-cooldown requires --resume')
     if args.resume and args.checkpoint:
         cli.error('--resume and --checkpoint cannot be combined')
     if getattr(args, 'source', None) and SOURCES[args.source][0] != args.kind:
@@ -78,6 +93,14 @@ def main(argv=None):
             if (state.get('min_ratings', 0), state.get('min_reviews', 0), state.get('activity_policy', 'all')) != (
                     args.min_ratings, args.min_reviews, args.activity_policy):
                 raise ValueError('Checkpoint activity policy differs; supply the original --min-ratings, --min-reviews and --activity-policy')
+            since = getattr(args, 'published_since', None)
+            if state.get('published_since') != (since.isoformat() if since else None):
+                raise ValueError('Checkpoint --published-since differs; supply the original value')
+            remaining = cooldown_remaining(state)
+            if remaining and (args.fetch_only or args.write) and not args.ignore_cooldown:
+                raise ValueError(f'Checkpoint is cooling down after an access restriction until '
+                                 f'{state["access_restrictions"][-1]["not_before"]} ({remaining:.0f}s left); '
+                                 'wait, or pass --ignore-cooldown deliberately')
         with database(args.env_file, write=args.write) as conn:
             if not args.resume:
                 limit = args.batches * args.batch_size
@@ -94,6 +117,7 @@ def main(argv=None):
                 state = {'version': 1, 'kind': args.kind, 'similar': args.command == 'similar',
                          'write': args.write, 'min_ratings': args.min_ratings, 'min_reviews': args.min_reviews,
                          'activity_policy': args.activity_policy, 'ids': ids, 'results': {}, 'discovery': progress,
+                         'published_since': args.published_since.isoformat() if getattr(args, 'published_since', None) else None,
                          'created_at': datetime.now(timezone.utc).isoformat(),
                          'selection': {'source': getattr(args, 'source', None),
                                        'active_since': str(args.active_since) if args.active_since else None,

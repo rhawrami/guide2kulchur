@@ -1,7 +1,7 @@
 """Bounded batches, explicit writes, and durable local checkpoints."""
 import asyncio
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
@@ -13,10 +13,11 @@ import psycopg
 from guide2kulchur.engineer.batchpullers import BatchBookPuller, BatchAuthorPuller, BatchUserPuller
 from .activity import activity_policy
 from .common import atomic_json
-from .http import Client, ResponseError
+from .http import DEFAULT_CHALLENGE_COOLDOWN, Client, ResponseError
 
 
-TERMINAL = {'success', 'missing', 'filtered'}
+# 'review' = fetched but needs a human decision (e.g. unknown publication date); never inserted.
+TERMINAL = {'success', 'missing', 'filtered', 'review'}
 INSERT_CLASSES = {'book': (BatchBookPuller, 'book_ids'), 'author': (BatchAuthorPuller, 'author_ids'),
                   'user': (BatchUserPuller, 'user_ids')}
 
@@ -32,6 +33,27 @@ def load_checkpoint(path, kind, similar, write):
             not isinstance(value, dict) for value in state['results'].values()):
         raise ValueError('Invalid checkpoint results')
     return state
+
+
+def cooldown_remaining(state, now=None):
+    """Seconds until the latest recorded access restriction's cooldown ends (0 if none)."""
+    restrictions = state.get('access_restrictions') or []
+    if not restrictions:
+        return 0
+    now = now or datetime.now(timezone.utc)
+    try:
+        not_before = datetime.fromisoformat(restrictions[-1]['not_before'])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError('Invalid access restriction record in checkpoint')
+    return max(0, (not_before - now).total_seconds())
+
+
+def publication_date(value):
+    """Parse the loader's MM/DD/YYYY first-publication string; None when unknown."""
+    try:
+        return datetime.strptime(value, '%m/%d/%Y').date() if value else None
+    except (TypeError, ValueError):
+        return None
 
 
 def pending(state):
@@ -119,6 +141,10 @@ async def run(conn, args, state, *, client_factory=Client):
     remaining = pending(state)[:args.batches * args.batch_size]
     semaphore = asyncio.Semaphore(args.concurrency)
     policy = activity_policy(args.kind, args.min_ratings, args.min_reviews, args.activity_policy)
+    published_since = getattr(args, 'published_since', None)
+    challenge_cooldown = getattr(args, 'challenge_cooldown', None)
+    if challenge_cooldown is None:
+        challenge_cooldown = DEFAULT_CHALLENGE_COOLDOWN[args.kind]
     async with client_factory(concurrency=args.concurrency, delay=args.request_delay,
                               timeout=args.timeout, user_agent=args.user_agent) as client:
         headers = getattr(client, 'headers', {})
@@ -136,10 +162,21 @@ async def run(conn, args, state, *, client_factory=Client):
                         data = await client.fetch(args.kind, identifier, similar=args.command == 'similar')
                         if args.command != 'similar' and not policy.accepts(data):
                             return {'id': identifier, 'status': 'filtered', 'reason': 'below activity thresholds'}
+                        if published_since and args.command != 'similar':
+                            published = publication_date(data.get('first_published'))
+                            if published is None:
+                                # Unknown dates are a review queue, never invalid IDs or inserts.
+                                return {'id': identifier, 'status': 'review', 'reason': 'unknown publication date',
+                                        'rating_count': data.get('rating_count'), 'review_count': data.get('review_count')}
+                            if published < published_since:
+                                return {'id': identifier, 'status': 'filtered',
+                                        'reason': f'first published {published.isoformat()} before {published_since.isoformat()}'}
                         return {'id': identifier, 'status': 'success', 'data': data}
                     except ResponseError as exc:
                         if exc.blocked:
-                            return {'id': identifier, 'status': 'blocked', 'error': str(exc), 'cooldown_seconds': exc.cooldown}
+                            return {'id': identifier, 'status': 'blocked', 'error': str(exc),
+                                    'cooldown_seconds': max(exc.cooldown, challenge_cooldown),
+                                    'diagnostics': exc.diagnostics}
                         if exc.missing:
                             return {'id': identifier, 'status': 'failed' if args.command == 'similar' else 'missing'}
                         if exc.status < 500:
@@ -169,7 +206,16 @@ async def run(conn, args, state, *, client_factory=Client):
             print(json.dumps({'batch': offset // args.batch_size + 1,
                               'counts': dict(Counter(r['status'] for r in records)), 'checkpoint': str(path)}))
             if client.blocked:
-                print(f'Stopped: {client.blocked}. Wait at least {client.blocked.cooldown:.0f}s and review access before --resume.')
+                cooldown = max(client.blocked.cooldown, challenge_cooldown)
+                now = datetime.now(timezone.utc)
+                state.setdefault('access_restrictions', []).append({
+                    'at': now.isoformat(), 'not_before': (now + timedelta(seconds=cooldown)).isoformat(),
+                    'cooldown_seconds': cooldown, 'status': client.blocked.status,
+                    'diagnostics': client.blocked.diagnostics,
+                    'previous_ok_diagnostics': getattr(client, 'last_ok_diagnostics', None)})
+                atomic_json(path, state)
+                print(f'Stopped: {client.blocked}. Cooling down until {state["access_restrictions"][-1]["not_before"]} '
+                      f'({cooldown:.0f}s); review access before --resume.')
                 return 2
             if offset + args.batch_size < len(remaining):
                 await asyncio.sleep(args.batch_delay)
