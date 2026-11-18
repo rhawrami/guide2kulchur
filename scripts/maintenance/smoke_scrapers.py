@@ -19,7 +19,7 @@ from guide2kulchur.pipeline.common import add_database, atomic_json, database, n
 from guide2kulchur.pipeline.http import DEFAULT_CHALLENGE_COOLDOWN, Client, ResponseError, response_diagnostics
 from guide2kulchur.pipeline.runner import _write_records
 from guide2kulchur.pipeline.sources import TABLES, normalize_id
-from guide2kulchur.privateer.recruits import _rand_headers
+from guide2kulchur.privateer.recruits import default_headers
 
 
 class CaptureConnection:
@@ -215,7 +215,7 @@ async def execute(args, kinds, samples, output):
     reports = {}
     # Hold the profile constant for comparisons; each kind gets a fresh session,
     # like a standalone production command. No cross-kind cookie warmup.
-    profile = _rand_headers()
+    profile = default_headers()
     for index, kind in enumerate(kinds):
         report = await probe(kind, samples[kind], args, output, profile=profile)
         reports[kind] = report

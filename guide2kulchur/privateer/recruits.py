@@ -1,4 +1,4 @@
-import random
+import os
 import re
 from typing import (
     List, 
@@ -25,23 +25,32 @@ _TIMEOUT = aiohttp.ClientTimeout(total=10,
                                  sock_read=30)
 
 
-def _rand_headers(agents: List[str] = _AGENTS) -> Dict[str,str]:
-    '''
-    selects random agent header for HTTP requests
+DEFAULT_USER_AGENT = _AGENTS[2]
 
-    :agents: list of possible agents
+
+def default_headers(user_agent: Optional[str] = None) -> Dict[str, str]:
     '''
-    header = {
-        'User-Agent': random.choice(agents),
+    the single fixed request profile used for every Goodreads request
+
+    The user agent comes from `user_agent`, else the G2K_USER_AGENT environment
+    variable, else DEFAULT_USER_AGENT. Nothing is randomized or rotated.
+    '''
+    return {
+        'User-Agent': user_agent or os.environ.get('G2K_USER_AGENT') or DEFAULT_USER_AGENT,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-        'Accept-Language': random.choice(['en-US,en;q=0.9', 'en-US,en;q=0.8', 'en-GB,en;q=0.9']),
+        'Accept-Language': 'en-US,en;q=0.9',
         'Accept-Encoding': 'gzip, deflate',
         'Connection': 'keep-alive',
         'Upgrade-Insecure-Requests': '1'
     }
-    if random.choice([True,False]):
-        header['DNT'] = '1'
-    return header
+
+
+def _rand_headers(agents: Optional[List[str]] = None) -> Dict[str,str]:
+    '''
+    legacy name kept for existing call sites; returns the fixed `default_headers()`
+    profile (the `agents` argument is ignored, no rotation)
+    '''
+    return default_headers()
 
 
 def _check_soup(sp: Optional[BeautifulSoup],

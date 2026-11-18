@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup
 
 from guide2kulchur.engineer.recruits import HouseOfWisdom, Dante, FalseBardiya
 from guide2kulchur.engineer.simpullers import _parse_sim_books_page, _parse_sim_authors_page
-from guide2kulchur.privateer.recruits import _rand_headers
+from guide2kulchur.privateer.recruits import default_headers
 
 
 # Per-kind minimum wait before resuming after a challenge. Book pages stayed challenged
@@ -80,8 +80,7 @@ class CheckedSession:
 
     @asynccontextmanager
     async def get(self, url, **kwargs):
-        # Legacy loaders randomize every request. The new runner chooses once per
-        # session; no newer profile is silently substituted after our mixed trials.
+        # Legacy loaders pass their own headers; the session's fixed profile always wins.
         kwargs.pop('headers', None)
         kwargs.pop('timeout', None)
         try:
@@ -108,9 +107,8 @@ class Client:
     def __init__(self, *, concurrency=1, delay=5, timeout=30, user_agent=None, trace_configs=None):
         self.concurrency, self.delay, self.timeout = concurrency, delay, timeout
         self.trace_configs = list(trace_configs or [])
-        self.headers = _rand_headers()
-        if user_agent:
-            self.headers['User-Agent'] = user_agent
+        # One fixed profile for every run and request (G2K_USER_AGENT or --user-agent overrides).
+        self.headers = default_headers(user_agent)
         self.blocked = None
         self.last_diagnostics = self.last_ok_diagnostics = None
         self.lock = asyncio.Lock()

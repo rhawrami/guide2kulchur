@@ -54,7 +54,7 @@ def parser():
             cmd.add_argument('--published-since', type=date.fromisoformat,
                              help='books only: insert only records first published on/after this date; '
                                   'unknown dates are held as "review", never inserted')
-        cmd.add_argument('--user-agent', help='explicit profile override; default: one existing randomized profile per session')
+        cmd.add_argument('--user-agent', help='override the fixed user agent (default: G2K_USER_AGENT, else the built-in profile)')
         cmd.add_argument('--checkpoint', type=Path, help='new checkpoint path (default: logs/runs/<run-id>/checkpoint.json)')
         add_database(cmd)
         add_mode(cmd)
