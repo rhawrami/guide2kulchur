@@ -80,9 +80,9 @@ class SitemapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'ids.txt.gz'
             with gzip.open(path, 'wt') as stream:
-                stream.write('7\n0012\n')
+                stream.write('7\n0012\n' + '9' * 22 + '\n')
             baseline = IdSet.from_files([path], 'user')
-        self.assertEqual(len(baseline), 2)
+        self.assertEqual((len(baseline), baseline.skipped), (2, 1))
         self.assertTrue('12' in baseline and 7 in baseline and '120' not in baseline)
         with self.assertRaises(ValueError):
             goodreads_url('http://www.goodreads.com/x')

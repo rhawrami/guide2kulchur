@@ -98,7 +98,7 @@ async def genres(args):
 async def sitemap(args, work):
     """Fetch child sitemaps once each; keep only IDs absent from every baseline list."""
     baseline = IdSet.from_files(args.baseline, args.kind)
-    print(f'Baseline: {len(baseline)} {args.kind} IDs', flush=True)
+    print(f'Baseline: {len(baseline)} {args.kind} IDs ({baseline.skipped} out-of-range values skipped)', flush=True)
     async with Client(delay=args.request_delay, timeout=args.timeout) as client:
         proxy = CheckedSession(client)
         if work.state.get('children') is None:

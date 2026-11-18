@@ -41,10 +41,20 @@ def sitemap_entries(content):
     return entries
 
 
+MAX_ID = 2**63 - 1
+
+
 class IdSet:
-    """Compact sorted membership set for multi-million-ID baselines (8 bytes per ID)."""
+    """Compact sorted membership set for multi-million-ID baselines (8 bytes per ID).
+
+    Values outside the signed 64-bit range cannot be Goodreads IDs (old lists contain a few
+    junk digit runs); they are skipped and counted in `skipped`.
+    """
     def __init__(self, values=()):
-        self.values = array('q', sorted({int(value) for value in values}))
+        values = {int(value) for value in values}
+        valid = {value for value in values if 0 <= value <= MAX_ID}
+        self.skipped = len(values) - len(valid)
+        self.values = array('q', sorted(valid))
 
     @classmethod
     def from_files(cls, paths, kind):
