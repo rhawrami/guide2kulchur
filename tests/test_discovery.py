@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import gzip
 import io
@@ -122,6 +123,34 @@ class SitemapTests(unittest.TestCase):
                 self.assertEqual(main(argv + ['--resume', '--ignore-cooldown']), 0)
             with gzip.open(output, 'rt') as stream:
                 self.assertEqual(stream.read().split(), ['30', '9'])
+
+
+class CardsCliTests(unittest.TestCase):
+    def test_network_errors_are_retried_once_then_skipped_not_fatal(self):
+        shelf = (FIXTURES / 'shelf.html').read_text()
+        urls = [f'https://www.goodreads.com/author/list/{i}' for i in (1, 2, 3)]
+        calls = []
+        async def fake_fetch(proxy, url, binary=False):
+            calls.append(url)
+            if url == urls[0] and calls.count(url) == 1:
+                raise asyncio.TimeoutError()  # transient: retried once, then succeeds
+            if url == urls[1]:
+                raise asyncio.TimeoutError()  # persistent: recorded as failed, run continues
+            return shelf
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'cards.json'
+            argv = ['cards', '--url', *urls, '--output', str(output), '--execute', '--request-delay', '0']
+            client = MagicMock()
+            client.return_value.__aenter__ = AsyncMock(return_value=client.return_value)
+            client.return_value.__aexit__ = AsyncMock(return_value=False)
+            with patch('scripts.collection.discover.fetch', side_effect=fake_fetch), \
+                    patch('scripts.collection.discover.Client', client), redirect_stdout(io.StringIO()):
+                self.assertEqual(main(argv), 0)
+            state = json.loads((Path(tmp) / 'cards.json.work' / 'state.json').read_text())
+            self.assertEqual(sorted(state['done']), [urls[0], urls[2]])
+            self.assertEqual(state['failed'], {urls[1]: {'position': 1, 'error': 'TimeoutError'}})
+            self.assertEqual(calls.count(urls[1]), 2)
+            self.assertEqual(len(json.loads(output.read_text())['candidates']), 2)
 
 
 class RankCliTests(unittest.TestCase):

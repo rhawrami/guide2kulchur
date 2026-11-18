@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import sys
 
+import aiohttp
 import psycopg
 
 from guide2kulchur.engineer.plotinus import Plotinus
@@ -143,7 +144,26 @@ async def cards(args, work):
         for position, url in enumerate(work.state['urls']):
             if url in work.state['done']:
                 continue
-            found = parse_listing_cards(await fetch(proxy, url), url)
+            found, error = None, None
+            for _ in range(2):  # one bounded retry for network/server errors, never for challenges
+                try:
+                    found = parse_listing_cards(await fetch(proxy, url), url)
+                    break
+                except ResponseError as exc:
+                    if exc.blocked:
+                        raise
+                    error = f'HTTP {exc.status}'
+                    if exc.status == 404:
+                        break
+                except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+                    error = type(exc).__name__
+            if found is None:
+                # Recorded and skipped; not in `done`, so a later --resume tries it again.
+                work.state.setdefault('failed', {})[url] = {'position': position, 'error': error}
+                work.save()
+                print(f'{position + 1}/{len(work.state["urls"])} {url}: failed ({error})', flush=True)
+                continue
+            work.state.get('failed', {}).pop(url, None)
             atomic_json(work.path / 'pages' / f'{position:05d}.json', found)
             work.state['done'][url] = {'position': position, 'cards': len(found),
                                        'with_counts': sum(card['ratings_count'] is not None for card in found)}
@@ -229,7 +249,7 @@ def build_parser():
                              help='add author book-list pages for the N stored authors with most ratings (read-only DB)')
             sub.add_argument('--min-author-ratings', type=int, default=1000)
             sub.add_argument('--author-list-template', default=AUTHOR_LIST_TEMPLATE,
-                             help='URL template with {id} (default is UNVERIFIED; test one page first)')
+                             help='URL template with {id} (default verified 2026-11-18: 30 cards per page, newest first)')
         add_database(sub)
     sub = subs.add_parser('rank', help='offline ranking plus read-only DB anti-join; no network requests')
     sub.add_argument('--input', type=Path, nargs='+', required=True, help='cards output JSON file(s)')
