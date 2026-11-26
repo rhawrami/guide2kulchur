@@ -257,12 +257,11 @@ class FalseBardiya(FalseDmitry):
                     # mind the mess below future me, you were having trouble with filtering
                     # by the anchor text, so you decided to use the much easier href link
                     # you also replace hyphens in shelf names with spaces
-                    if (name_link := shelf.get('href')) and (re.search(r'shelf=.*$', name_link)):
-                        name = re.search(r'shelf=.*$', name_link).group(0)
-                        name = urllib.parse.unquote(name)   # since we're pulling from href, some strings will get percent-encoded
-                        name = re.sub(r'^shelf=', '', name)
+                    # Exclusive shelves link as ?shelf=read; custom shelves as ?tag=favorites (since 2026).
+                    if (name_link := shelf.get('href')) and (found := re.search(r'[?&](?:shelf|tag)=([^&#]*)', name_link)):
+                        name = urllib.parse.unquote(found.group(1))   # hrefs are percent-encoded
                         if name:
-                            shelf_names.append(name)    # in case of weird regex subbing
+                            shelf_names.append(name)
         
         return shelf_names if shelf_names else None
 
