@@ -278,14 +278,16 @@ def parse_year_in_books(html, year):
         image = node.find('img', title=True)
         title, _, author = (image['title'] if image else '').rpartition(' by ')
         books.append({'book_id': book_id, 'title': title or None, 'author_name': author or None})
-    counts = {_text(box.find('div', class_='heroImageContainer__countLabel')):
-              _text(box.find('div', class_='heroImageContainer__count'))
-              for box in soup.find_all('div', class_='heroImageContainer__avatarOrCount')
-              if box.find('div', class_='heroImageContainer__countLabel')}
+    # Current years use heroImageContainer__*, earlier years (e.g. 2024) headerImageContainer__*.
+    counts = {_text(box.find('div', class_=re.compile(r'ImageContainer__countLabel$'))):
+              _text(box.find('div', class_=re.compile(r'ImageContainer__count$')))
+              for box in soup.find_all('div', class_=re.compile(r'^(hero|header)ImageContainer__avatarOrCount$'))
+              if box.find('div', class_=re.compile(r'ImageContainer__countLabel$'))}
     read = re.fullmatch(_NUMBER, counts.get('books read') or counts.get('book read') or '')
     pages = re.fullmatch(_NUMBER, counts.get('pages read') or counts.get('page read') or '')
     average = re.search(rf'average rating for {int(year)}\s+(\d(?:\.\d+)?)', text)
-    shown = re.search(rf'\b{int(year)} Year in Books\b', text)
+    # '2025 Year in Books' (current template) or "NAME'S 2024 BOOKS" (earlier years).
+    shown = re.search(rf'\b{int(year)} Year in Books\b|\b{int(year)} BOOKS\b', text)
     return {'year': int(year), 'found': bool(shown), 'books_read': _int(read.group(1)) if read else None,
             'pages_read': _int(pages.group(1)) if pages else None,
             'avg_rating': float(average.group(1)) if average else None,

@@ -91,6 +91,13 @@ class YearAndDistributionTests(unittest.TestCase):
                                          {'book_id': '2002', 'title': 'Stand by Me', 'author_name': 'Two Writers'}])
         self.assertFalse(parse_year_in_books(read('year_in_books.html'), 2024)['found'])
 
+    def test_year_in_books_earlier_template(self):
+        # Earlier years: headerImageContainer__* classes and "NAME'S 2024 BOOKS" instead of the hero heading.
+        year = parse_year_in_books(read('year_in_books_2024.html'), 2024)
+        self.assertEqual((year['found'], year['books_read'], year['pages_read'], year['avg_rating'], year['listed']),
+                         (True, 205, 1567, 3.71, 2))
+        self.assertFalse(parse_year_in_books(read('year_in_books_2024.html'), 2023)['found'])
+
     def test_rating_distribution(self):
         self.assertEqual(parse_rating_distribution(read('rating_distribution.html')), {5: 871, 4: 2339, 3: 0})
         self.assertIsNone(parse_rating_distribution('<html></html>'))
