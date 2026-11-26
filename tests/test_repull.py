@@ -1,0 +1,208 @@
+import asyncio
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, patch
+
+from guide2kulchur.pipeline import repull
+from guide2kulchur.pipeline.http import Client, ResponseError
+
+FIXTURES = Path(__file__).parent / 'fixtures'
+PRIVATE = ('<html><body><div class="mainContentFloat"><div class="leftContainer">'
+           '<div id="privateProfile">This profile is private.</div></div></div></body></html>')
+
+
+def read(name):
+    return (FIXTURES / name).read_text()
+
+
+def pages_for(user_id):
+    """Synthetic pages keyed by URL; the fixtures all describe user 7."""
+    return {repull.profile_url(user_id): read('user_profile_extras.html'),
+            repull.updates_url(user_id): read('user_updates.html'),
+            repull.rating_distribution_url(user_id): read('rating_distribution.html'),
+            repull.year_in_books_url(user_id, 2025): read('year_in_books.html')}
+
+
+class FakeClient:
+    """Serves fixture pages; 404 for unknown URLs; a 202 challenge for user 99."""
+    instances = []
+
+    def __init__(self, **kwargs):
+        self.kwargs, self.blocked, self.urls, self.holds = kwargs, None, [], []
+        self.pages = {**pages_for('7'), repull.profile_url('8'): PRIVATE}
+        FakeClient.instances.append(self)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def hold(self, seconds):
+        self.holds.append(seconds)
+
+    async def get_page(self, url):
+        if self.blocked:
+            raise self.blocked
+        self.urls.append(url)
+        await asyncio.sleep(0)
+        if url == repull.profile_url('99'):
+            self.blocked = ResponseError(202, True)
+            raise self.blocked
+        if url not in self.pages:
+            raise ResponseError(404)
+        return self.pages[url], {'redirects': 0}
+
+
+def args(**overrides):
+    values = dict(max_users=None, rate=5.0, concurrency=2, batch_size=2, batch_delay=3, years=[2024, 2025],
+                  attempts=1, backoff=0, timeout=5, user_agent=None, challenge_cooldown=None, write=True)
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+class RowsTests(unittest.TestCase):
+    def record(self):
+        html = read('user_profile_extras.html')
+        return {'user_id': '7', 'fetched_at': datetime(2026, 11, 26, tzinfo=timezone.utc),
+                'legacy': repull.legacy_fields(html, '7'), 'profile': repull.parse_profile(html),
+                'events': repull.parse_updates(read('user_updates.html'), '7'),
+                'rating_dist': repull.parse_rating_distribution(read('rating_distribution.html')),
+                'year_books': [repull.parse_year_in_books(read('year_in_books.html'), 2025)]}
+
+    def test_legacy_and_private(self):
+        legacy = repull.legacy_fields(read('user_profile_extras.html'), '7')
+        self.assertEqual((legacy['user_id'], legacy['user_name'], legacy['shelves'][-1]),
+                         ('7', 'Example Reader', 'all-time faves'))
+        with self.assertRaises(repull.PrivateProfile):
+            repull.legacy_fields(PRIVATE, '8')
+        with self.assertRaises(ValueError):
+            repull.legacy_fields(read('user_profile_extras.html'), '70')   # page is for another user
+
+    def test_rows(self):
+        built = repull.rows(self.record())
+        self.assertEqual(len(built['legacy']), len(repull.LEGACY_COLUMNS) + 1)
+        self.assertEqual(built['legacy'][-1], '7')
+        self.assertEqual(repull.UPDATE_LEGACY.count('%s'), len(built['legacy']))
+        profile = built['profile']
+        self.assertEqual(repull.UPSERT_PROFILE.count('%s'), len(profile))
+        self.assertEqual(profile[12], [None, None, 0, 2339, 871])        # 1..5 stars
+        self.assertEqual(profile[13], ['77'])
+        self.assertNotIn('text', profile[15].obj[0])                       # quote text stays in false_dmitry
+        self.assertEqual({row[0] for row in built['events']}, {'101', '102', '103', '104', '105', '106'})
+        self.assertTrue(all(repull.UPSERT_EVENT.count('%s') == len(row) for row in built['events']))
+        self.assertEqual(built['years'], [('7', 2025, 205, 1567, 3.71, ['2001', '2002'],
+                                           datetime(2026, 11, 26, tzinfo=timezone.utc))])
+        self.assertEqual(built['stubs']['2001'], ('Short', None, 'Writer'))
+        self.assertEqual(built['stubs']['1001'][:2], ('Book A', '42'))
+
+    def test_persist_one_transaction(self):
+        conn = MagicMock()
+        cursor = conn.cursor.return_value.__enter__.return_value
+        repull.persist(conn, [self.record()])
+        conn.transaction.assert_called_once()
+        statements = [call.args[0] for call in cursor.executemany.call_args_list]
+        self.assertEqual(statements, [repull.UPDATE_LEGACY, repull.UPSERT_PROFILE, repull.UPSERT_EVENT, repull.UPSERT_YEAR])
+        stub_sql, stub_params = cursor.execute.call_args.args
+        self.assertIn('NOT EXISTS (SELECT 1 FROM public.alexandria', stub_sql)
+        self.assertEqual(len(stub_params), 4)
+        for sql in statements + [stub_sql]:
+            self.assertNotRegex(sql, r'(?i)\b(TRUNCATE|DELETE|DROP)\b')
+
+
+class RunTests(unittest.TestCase):
+    def run_users(self, ids, **overrides):
+        FakeClient.instances.clear()
+        state = {'version': 1, 'write': True, 'ids': ids, 'results': {}}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(repull, 'persist') as persist:
+            path = Path(tmp) / 'checkpoint.json'
+            code = asyncio.run(repull.run(MagicMock(), args(**overrides), state, path, client_factory=FakeClient))
+            saved = json.loads(path.read_text())
+            requests = (path.parent / 'requests.jsonl').read_text().splitlines()
+        return code, saved, persist, FakeClient.instances[0], requests
+
+    def test_statuses_batches_and_pages(self):
+        code, saved, persist, client, requests = self.run_users(['7', '8', '404'], concurrency=1)
+        self.assertEqual(code, 0)
+        self.assertEqual({k: v['status'] for k, v in saved['results'].items()},
+                         {'7': 'success', '8': 'private', '404': 'missing'})
+        # Profile, updates, distribution, then each requested year (2024 is a 404 -> no row).
+        self.assertEqual(client.urls[:5], [repull.profile_url('7'), repull.updates_url('7'),
+                                           repull.rating_distribution_url('7'), repull.year_in_books_url('7', 2024),
+                                           repull.year_in_books_url('7', 2025)])
+        self.assertEqual(saved['results']['7']['years'], 1)
+        self.assertNotIn('data', saved['results']['7'])
+        written = [record['user_id'] for call in persist.call_args_list for record in call.args[1]]
+        self.assertEqual(written, ['7'])
+        self.assertEqual(client.holds, [3])                  # one full batch of 2, then the final flush
+        self.assertEqual(client.kwargs['delay'], 0.2)        # 5 requests/s
+        self.assertEqual(len(requests), 7)
+        self.assertEqual(saved['stages'][0]['statuses'], {'200': 5, '404': 2})
+
+    def test_challenge_stops_and_keeps_pending(self):
+        code, saved, persist, client, _ = self.run_users(['7', '99', '8', '404'], concurrency=1, batch_size=10)
+        self.assertEqual(code, 2)
+        self.assertEqual({k: v['status'] for k, v in saved['results'].items()}, {'7': 'success'})
+        self.assertEqual(repull.pending(saved), ['99', '8', '404'])
+        self.assertEqual(saved['access_restrictions'][0]['status'], 202)
+        self.assertNotIn(repull.profile_url('8'), client.urls)   # nothing requested after the challenge
+
+    def test_fetch_only_does_not_write(self):
+        _, saved, persist, _, _ = self.run_users(['7'], write=False)
+        persist.assert_not_called()
+        self.assertEqual(saved['results']['7']['status'], 'success')
+
+
+class PacerAndCliTests(unittest.TestCase):
+    def test_hold_pauses_all_requests(self):
+        async def scenario():
+            client = Client(concurrency=2, delay=0.01)
+            await client.pace()
+            client.hold(0.15)
+            started = time.monotonic()
+            await asyncio.gather(client.pace(), client.pace())
+            return time.monotonic() - started
+        self.assertGreaterEqual(asyncio.run(scenario()), 0.15)
+
+    def test_redirect_hops_are_paced(self):
+        from contextlib import asynccontextmanager
+        responses = {'https://www.goodreads.com/user/show/7': (301, {'Location': '/user/show/7-example'}, ''),
+                     'https://www.goodreads.com/user/show/7-example': (200, {}, 'ok'),
+                     'https://www.goodreads.com/user/show/8': (302, {'Location': 'https://evil.invalid/x'}, '')}
+
+        @asynccontextmanager
+        async def get(url, allow_redirects=True):
+            self.assertFalse(allow_redirects)
+            status, headers, text = responses[url]
+            async def body(errors=None):
+                return text
+            yield SimpleNamespace(status=status, headers=headers, url=url, history=(), cookies=None, text=body)
+
+        async def scenario():
+            client = Client(concurrency=1, delay=0)
+            client.session = SimpleNamespace(get=get)
+            with patch.object(client, 'pace', wraps=client.pace) as pace:
+                text, diagnostics = await client.get_page('https://www.goodreads.com/user/show/7')
+                self.assertEqual((text, diagnostics['redirects'], pace.await_count), ('ok', 1, 2))
+            with self.assertRaises(ValueError):
+                await client.get_page('https://www.goodreads.com/user/show/8')
+        asyncio.run(scenario())
+
+    def test_cli_validation_is_offline(self):
+        with patch.object(repull, 'database') as database:
+            for argv in (['--sample', '5', '--rate', '6'], ['--sample', '5', '--rate', '0'],
+                         ['--sample', '5', '--years', '2025', '2025'], ['--sample', '5', '--ignore-cooldown']):
+                with self.subTest(argv=argv), self.assertRaises(SystemExit), patch('sys.stderr'):
+                    repull.main(argv)
+            with self.assertRaises(SystemExit), patch('sys.stdout'):
+                repull.main(['--help'])
+            database.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import time
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -113,6 +113,7 @@ class Client:
         self.last_diagnostics = self.last_ok_diagnostics = None
         self.lock = asyncio.Lock()
         self.next_request = 0
+        self.not_before = 0
 
     async def __aenter__(self):
         self.session = aiohttp.ClientSession(
@@ -129,11 +130,47 @@ class Client:
         async with self.lock:
             if self.blocked:
                 raise self.blocked
-            await asyncio.sleep(max(0, self.next_request - time.monotonic()))
+            # Re-check after sleeping: hold() may have extended the pause meanwhile.
+            while (wait := max(self.next_request, self.not_before) - time.monotonic()) > 0:
+                await asyncio.sleep(wait)
             # A response from another in-flight request may have blocked the run.
             if self.blocked:
                 raise self.blocked
             self.next_request = time.monotonic() + self.delay
+
+    def hold(self, seconds):
+        """Pause every future request for `seconds` (e.g. between batches) without draining workers."""
+        self.not_before = max(self.not_before, time.monotonic() + seconds)
+
+    async def get_page(self, url, *, max_redirects=3):
+        """Paced GET -> (text, sanitized diagnostics); raises ResponseError like fetch().
+
+        Redirects are followed by hand so every hop (e.g. /user/show/1 -> /user/show/1-slug)
+        passes through pace(): the configured delay then bounds the true request rate.
+        """
+        for hop in range(max_redirects + 1):
+            await self.pace()
+            async with self.session.get(url, allow_redirects=False) as response:
+                location = response.headers.get('Location')
+                if response.status in (301, 302, 303, 307, 308) and location:
+                    target = urljoin(str(response.url), location)
+                    if urlparse(target).hostname not in ('www.goodreads.com', 'goodreads.com'):
+                        raise ValueError('Redirected off Goodreads')
+                    url = target
+                    continue
+                text = await response.text(errors='replace')
+                diagnostics = {**response_diagnostics(response), 'redirects': hop}
+                self.last_diagnostics = diagnostics
+                try:
+                    check_response(response.status, response.headers, text, getattr(response, 'url', None))
+                except ResponseError as exc:
+                    exc.diagnostics = diagnostics
+                    if exc.blocked:
+                        self.blocked = exc
+                    raise
+                self.last_ok_diagnostics = diagnostics
+                return text, diagnostics
+        raise ResponseError(310)   # too many redirects: visible, not a missing record
 
     async def fetch(self, kind, identifier, *, similar=False):
         proxy = CheckedSession(self)
