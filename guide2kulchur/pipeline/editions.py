@@ -14,9 +14,13 @@ exclude both reasons to drop that work entirely. Books without a work ID are mat
 author, first-published year and rating-count range, otherwise kept as their own work.
 """
 from collections import Counter
+import csv
 from dataclasses import dataclass
+import gzip
 import re
 import sqlite3
+
+import psycopg
 
 EXTRA_EDITION = 'extra_edition'
 UNCOMBINED_DUPLICATE = 'uncombined_duplicate'
@@ -176,3 +180,106 @@ def build(editions, index, stats, *, dup_ratio=0.05, dup_min_anchor=20, orphan_t
             yield Exclusion(edition.book_id, match[0], match[1], EXTRA_EDITION)
         else:
             stats['orphans_kept'] += 1
+
+
+# Loading -----------------------------------------------------------------------------
+
+REASONS = (EXTRA_EDITION, UNCOMBINED_DUPLICATE)
+HEADER = ['book_id', 'work_id', 'keep_book_id', 'reason']
+
+
+class LoadError(ValueError):
+    pass
+
+
+def read_exclusions(path, summary):
+    """Validate a built CSV against its summary before anything touches the database."""
+    rows, seen = [], set()
+    with gzip.open(path, 'rt', newline='') as stream:
+        reader = csv.reader(stream)
+        if next(reader, None) != HEADER:
+            raise LoadError(f'unexpected header in {path}')
+        for line, row in enumerate(reader, start=2):
+            if len(row) != 4 or not all(row):
+                raise LoadError(f'line {line}: expected four non-empty fields')
+            if row[3] not in REASONS:
+                raise LoadError(f'line {line}: unknown reason {row[3]!r}')
+            if row[0] in seen:
+                raise LoadError(f'line {line}: duplicate book_id {row[0]}')
+            seen.add(row[0])
+            rows.append(tuple(row))
+    by_reason = Counter(row[3] for row in rows)
+    expected = summary.get('rows_by_reason', {})
+    if dict(by_reason) != {k: v for k, v in expected.items() if v}:
+        raise LoadError(f'row counts {dict(by_reason)} do not match the summary {expected}')
+    return rows
+
+
+CHECKS = {
+    'excluded_book_missing': '''SELECT count(*) FROM pg_temp.exclusion_load x
+        WHERE NOT EXISTS (SELECT 1 FROM public.alexandria a WHERE a.book_id = x.book_id)''',
+    'kept_book_missing': '''SELECT count(*) FROM pg_temp.exclusion_load x
+        WHERE NOT EXISTS (SELECT 1 FROM public.alexandria a WHERE a.book_id = x.keep_book_id)''',
+    'work_id_mismatch': '''SELECT count(*) FROM pg_temp.exclusion_load x JOIN public.alexandria a USING (book_id)
+        WHERE a.sim_books_url_id IS NOT NULL AND a.sim_books_url_id <> x.work_id''',
+    'orphan_author_mismatch': '''SELECT count(*) FROM pg_temp.exclusion_load x
+        JOIN public.alexandria a ON a.book_id = x.book_id JOIN public.alexandria k ON k.book_id = x.keep_book_id
+        WHERE a.sim_books_url_id IS NULL AND a.author_id IS DISTINCT FROM k.author_id''',
+}
+VERIFY = {
+    'table_rows': 'SELECT count(*) FROM public.edition_exclusions',
+    'books_total': 'SELECT count(*) FROM public.alexandria',
+    'works_with_several_kept_books': '''SELECT count(*) FROM (SELECT a.sim_books_url_id FROM public.alexandria a
+        WHERE a.sim_books_url_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM public.edition_exclusions x WHERE x.book_id = a.book_id)
+        GROUP BY 1 HAVING count(*) > 1) several''',
+}
+
+
+def load_exclusions(conn, rows, summary, *, create_sql=None, replace=False, dry_run=True):
+    """Insert validated rows in ONE transaction; any failed check (or a dry run) rolls back.
+
+    create_sql: the reviewed migration, applied in the same transaction as the first load.
+    replace: refresh an existing table (ordinary DELETE + INSERT, never TRUNCATE)."""
+    report = {'rows': len(rows), 'dry_run': dry_run}
+    try:
+        with conn.transaction():
+            if create_sql:
+                conn.execute(create_sql)
+            existing = conn.execute('SELECT count(*) FROM public.edition_exclusions').fetchone()[0]
+            if existing and not replace:
+                raise LoadError(f'edition_exclusions already has {existing} rows; use --replace to refresh')
+            conn.execute('CREATE TEMP TABLE exclusion_load (book_id text, work_id text, keep_book_id text, '
+                         'reason text) ON COMMIT DROP')
+            with conn.cursor().copy('COPY pg_temp.exclusion_load FROM STDIN') as copy:
+                for row in rows:
+                    copy.write_row(row)
+            for name, query in CHECKS.items():
+                report[name] = conn.execute(query).fetchone()[0]
+                if report[name]:
+                    raise LoadError(f'check {name} failed: {report[name]} rows')
+            if replace:
+                report['deleted'] = conn.execute('DELETE FROM public.edition_exclusions').rowcount
+            report['inserted'] = conn.execute('''INSERT INTO public.edition_exclusions (book_id, work_id,
+                keep_book_id, reason) SELECT book_id, work_id, keep_book_id, reason FROM pg_temp.exclusion_load''').rowcount
+            for name, query in VERIFY.items():
+                report[name] = conn.execute(query).fetchone()[0]
+            failures = []
+            if report['inserted'] != len(rows) or report['table_rows'] != len(rows):
+                failures.append('inserted row count')
+            if report['books_total'] != summary['counts']['books']:
+                failures.append(f"alexandria changed since the build ({report['books_total']} vs "
+                                f"{summary['counts']['books']} books); rebuild first")
+            if report['works_with_several_kept_books']:
+                failures.append('works with several kept books')
+            report['books_kept'] = report['books_total'] - report['table_rows']
+            if failures:
+                raise LoadError('; '.join(failures))
+            if dry_run:
+                raise psycopg.Rollback()
+    except LoadError as error:
+        report['error'] = str(error)
+        report['committed'] = False
+        return report
+    report['committed'] = not dry_run
+    return report
