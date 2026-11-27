@@ -11,9 +11,13 @@ import asyncio
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import math
+import random
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 import statistics
 import sys
 import time
@@ -35,6 +39,7 @@ from .userpages import (parse_profile, parse_rating_distribution, parse_updates,
 MAX_RATE = 5.0            # pages/s agreed for the 2026 pilot; raise only deliberately
 TERMINAL = {'success', 'private', 'missing'}
 VERSION = 1
+LOGGER = 'repull'
 
 
 class PrivateProfile(Exception):
@@ -105,37 +110,60 @@ class Metrics:
         }
 
 
-async def get(client, metrics, kind, url, *, allow_missing=False):
-    started = time.monotonic()
-    try:
-        text, diagnostics = await client.get_page(url)
-    except ResponseError as exc:
-        metrics.add(kind, exc.status, time.monotonic() - started, (exc.diagnostics or {}).get('redirects', 0))
-        if allow_missing and exc.missing:
-            return None
-        raise
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        metrics.add(kind, 'network', time.monotonic() - started)
-        raise
-    metrics.add(kind, 200, time.monotonic() - started, diagnostics.get('redirects', 0), len(text))
-    return text
+class Retry:
+    """Per-user retry budget for network errors/timeouts and 5xx; exponential backoff with jitter.
+
+    Challenges, rate limits and other 4xx are never retried.
+    """
+    def __init__(self, retries=3, backoff=5.0, log=None):
+        self.left, self.used, self.backoff, self.log = retries, 0, backoff, log or logging.getLogger(LOGGER)
+
+    async def wait(self, kind, url, error):
+        delay = self.backoff * 2 ** self.used * random.uniform(0.8, 1.2)
+        self.left, self.used = self.left - 1, self.used + 1
+        self.log.info('RETRY %s %s in %.1fs after %s (retry %s)', kind, urlparse(url).path, delay, error, self.used)
+        await asyncio.sleep(delay)
 
 
-async def collect_user(client, metrics, user_id, years):
+async def get(client, metrics, kind, url, *, allow_missing=False, retry=None):
+    while True:
+        started = time.monotonic()
+        try:
+            text, diagnostics = await client.get_page(url)
+            metrics.add(kind, 200, time.monotonic() - started, diagnostics.get('redirects', 0), len(text))
+            return text
+        except ResponseError as exc:
+            metrics.add(kind, exc.status, time.monotonic() - started, (exc.diagnostics or {}).get('redirects', 0))
+            if allow_missing and exc.missing:
+                return None
+            if exc.blocked or exc.status < 500:
+                raise
+            error = exc
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            metrics.add(kind, 'network', time.monotonic() - started)
+            error = exc
+        if retry is None or retry.left <= 0 or client.blocked:
+            raise error
+        await retry.wait(kind, url, type(error).__name__ if not isinstance(error, ResponseError) else str(error))
+
+
+async def collect_user(client, metrics, user_id, years, retry=None):
     """All pages for one user. Raises PrivateProfile, ResponseError, or a parse/network error."""
-    html = await get(client, metrics, 'profile', profile_url(user_id))
+    html = await get(client, metrics, 'profile', profile_url(user_id), retry=retry)
     legacy = legacy_fields(html, user_id)
     profile = parse_profile(html)
-    updates = await get(client, metrics, 'updates', updates_url(user_id), allow_missing=True)
+    updates = await get(client, metrics, 'updates', updates_url(user_id), allow_missing=True, retry=retry)
     events = parse_updates(updates, user_id) if updates else []
     distribution = None
     if legacy.get('rating_count'):
-        page = await get(client, metrics, 'rating_distribution', rating_distribution_url(user_id), allow_missing=True)
+        page = await get(client, metrics, 'rating_distribution', rating_distribution_url(user_id),
+                         allow_missing=True, retry=retry)
         distribution = parse_rating_distribution(page) if page else None
     year_books = []
     if read_shelf_count(profile) != 0:   # unknown or positive: the Year in Books pages may have books
         for year in years:
-            page = await get(client, metrics, 'year_in_books', year_in_books_url(user_id, year), allow_missing=True)
+            page = await get(client, metrics, 'year_in_books', year_in_books_url(user_id, year),
+                             allow_missing=True, retry=retry)
             if page and (parsed := parse_year_in_books(page, year))['found']:
                 year_books.append(parsed)
     return {'user_id': str(user_id), 'fetched_at': datetime.now(timezone.utc), 'legacy': legacy,
@@ -261,8 +289,11 @@ def sample_users(conn, limit, *, min_ratings, active_since, percent, seed):
     return [row[0] for row in conn.execute(query, (percent, seed, min_ratings, active_since, active_since, limit))]
 
 
-def known_users(conn, ids):
-    found = {row[0] for row in conn.execute('SELECT user_id FROM public.false_dmitry WHERE user_id = ANY(%s)', (ids,))}
+def known_users(conn, ids, *, skip_done=False):
+    query = 'SELECT f.user_id FROM public.false_dmitry f WHERE f.user_id = ANY(%s)'
+    if skip_done:
+        query += ' AND NOT EXISTS (SELECT 1 FROM public.user_profiles p WHERE p.user_id = f.user_id)'
+    found = {row[0] for row in conn.execute(query, (ids,))}
     return [item for item in ids if item in found]
 
 
@@ -272,14 +303,40 @@ def pending(state):
     return [item for item in state['ids'] if state['results'].get(item, {}).get('status') not in TERMINAL]
 
 
+def setup_logging(directory, *, max_bytes=5_000_000, backups=10):
+    """Rotating progress (INFO+) and error (ERROR+) logs plus stdout, like the 2025 gen_logger."""
+    logger = logging.getLogger(LOGGER)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter('%(asctime)s %(levelname)s := %(message)s', datefmt='%m-%d-%Y %H:%M:%S')
+    for handler, level in ((RotatingFileHandler(directory / 'repull_prog.log', maxBytes=max_bytes, backupCount=backups), logging.INFO),
+                           (RotatingFileHandler(directory / 'repull_err.log', maxBytes=max_bytes, backupCount=backups), logging.ERROR),
+                           (logging.StreamHandler(sys.stdout), logging.INFO)):
+        handler.setLevel(level)
+        handler.setFormatter(fmt)
+        logger.addHandler(handler)
+    return logger
+
+
 async def run(conn, args, state, path, *, client_factory=Client):
+    log = logging.getLogger(LOGGER)
     queue = pending(state)[:args.max_users] if args.max_users else pending(state)
     metrics, done, stage = Metrics(), [], {'rate': args.rate, 'concurrency': args.concurrency,
                                            'batch_size': args.batch_size, 'batch_delay': args.batch_delay,
-                                           'years': args.years, 'started_at': datetime.now(timezone.utc).isoformat(),
-                                           'users': len(queue)}
+                                           'retries': args.retries, 'years': args.years,
+                                           'started_at': datetime.now(timezone.utc).isoformat(), 'users': len(queue)}
     iterator = iter(queue)
     cooldown = args.challenge_cooldown if args.challenge_cooldown is not None else DEFAULT_CHALLENGE_COOLDOWN['user']
+    counter = {'batch': 0, 'users': 0, 'requests': 0, 'at': time.monotonic()}
+    halt = []   # a DB failure: stop taking users, do not acknowledge anything further
+    log.info('RUN START %s: %s pending users | rate %s/s | concurrency %s | batch %s | delay %ss | retries %s | years %s',
+             path.parent.name, len(queue), args.rate, args.concurrency, args.batch_size, args.batch_delay,
+             args.retries, args.years)
 
     async with client_factory(concurrency=args.concurrency, delay=1 / args.rate, timeout=args.timeout,
                               user_agent=args.user_agent) as client:
@@ -288,52 +345,67 @@ async def run(conn, args, state, path, *, client_factory=Client):
                 return
             batch = done[:]
             done.clear()
+            started = time.monotonic()
             if args.write:
                 persist(conn, [record['data'] for record in batch if record['status'] == 'success'])
             for record in batch:
                 state['results'][record['id']] = {k: v for k, v in record.items() if k != 'data'}
             atomic_json(path, state)    # acknowledged only after the DB commit
+            # Per-batch progress line, in the spirit of the 2025 logs.
+            now, hits = time.monotonic(), len(metrics.requests) + sum(r[4] for r in metrics.requests)
+            counter['batch'] += 1
+            counter['users'] += len(batch)
+            log.info('batch %s: %s users %s | %s HTTP in %.1fs = %.2f/s | DB %.2fs | run %s/%s users, %.2f users/s',
+                     counter['batch'], len(batch), dict(Counter(r['status'] for r in batch)),
+                     hits - counter['requests'], now - counter['at'], (hits - counter['requests']) / max(1e-9, now - counter['at']),
+                     now - started, counter['users'], len(queue), counter['users'] / max(1e-9, now - metrics.started))
+            counter['requests'], counter['at'] = hits, now
             if args.batch_delay and not final:
                 client.hold(args.batch_delay)
                 metrics.paused += args.batch_delay
 
         async def worker():
             for user_id in iterator:
-                if client.blocked:
+                if client.blocked or halt:
                     return
-                for attempt in range(args.attempts):
-                    try:
-                        data = await collect_user(client, metrics, user_id, args.years)
-                        record = {'id': user_id, 'status': 'success', 'data': data,
-                                  'events': len(data['events']), 'years': len(data['year_books'])}
-                        if other := [e['phrase'] for e in data['events'] if e['action'] == 'other']:
-                            record['other_phrases'] = other[:5]   # local diagnostics only
-                        break
-                    except PrivateProfile:
-                        record = {'id': user_id, 'status': 'private'}
-                        break
-                    except ResponseError as exc:
-                        if exc.blocked:
-                            return   # user stays pending; the run stops below
-                        if exc.missing:
-                            record = {'id': user_id, 'status': 'missing'}
-                            break
-                        record = {'id': user_id, 'status': 'failed', 'error': str(exc)}
-                        if exc.status < 500:
-                            break
-                    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                        record = {'id': user_id, 'status': 'failed', 'error': type(exc).__name__}
-                    except Exception as exc:   # parser problems stay visible and retryable later
-                        record = {'id': user_id, 'status': 'failed', 'error': f'{type(exc).__name__}: {str(exc)[:200]}'}
-                        break
-                    if attempt + 1 < args.attempts and not client.blocked:
-                        await asyncio.sleep(args.backoff * 2 ** attempt)
-                if client.blocked:
+                retry = Retry(args.retries, args.backoff, log)
+                try:
+                    data = await collect_user(client, metrics, user_id, args.years, retry)
+                    record = {'id': user_id, 'status': 'success', 'data': data,
+                              'events': len(data['events']), 'years': len(data['year_books'])}
+                    if other := [e['phrase'] for e in data['events'] if e['action'] == 'other']:
+                        record['other_phrases'] = other[:5]   # local diagnostics only
+                except PrivateProfile:
+                    record = {'id': user_id, 'status': 'private'}
+                except ResponseError as exc:
+                    if exc.blocked:
+                        log.critical('BLOCKED on user %s: %s %s', user_id, exc, exc.diagnostics)
+                        return   # user stays pending; the run stops below
+                    record = ({'id': user_id, 'status': 'missing'} if exc.missing
+                              else {'id': user_id, 'status': 'failed', 'error': str(exc)})
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    record = {'id': user_id, 'status': 'failed', 'error': type(exc).__name__}
+                except Exception as exc:   # parser problems stay visible and retryable later
+                    record = {'id': user_id, 'status': 'failed', 'error': f'{type(exc).__name__}: {str(exc)[:200]}'}
+                if client.blocked and record['status'] == 'failed':
+                    return
+                if retry.used:
+                    record['retries'] = retry.used
+                if record['status'] == 'failed':
+                    log.error('FAILED user %s after %s retries: %s', user_id, retry.used, record['error'])
+                if halt:
                     return
                 done.append(record)
-                flush()
+                try:
+                    flush()
+                except Exception as exc:
+                    log.critical('DB WRITE FAILED (%s); stopping. Unacknowledged users stay pending.', type(exc).__name__)
+                    halt.append(exc)
+                    return
 
         await asyncio.gather(*(worker() for _ in range(args.concurrency)))
+        if halt:
+            raise halt[0]
         flush(final=True)
         stage.update(metrics.summary(), finished_at=datetime.now(timezone.utc).isoformat(),
                      outcomes=dict(Counter(state['results'].get(item, {}).get('status', 'pending') for item in queue)))
@@ -346,13 +418,15 @@ async def run(conn, args, state, path, *, client_factory=Client):
                 'cooldown_seconds': wait, 'status': client.blocked.status, 'diagnostics': client.blocked.diagnostics})
         state.setdefault('stages', []).append(stage)
         atomic_json(path, state)
-        with open(path.with_name('requests.jsonl'), 'a') as log:
+        with open(path.with_name('requests.jsonl'), 'a') as requests_log:
             for request in metrics.requests:
-                log.write(json.dumps(request) + '\n')
-    print(json.dumps({k: stage[k] for k in ('rate', 'concurrency', 'batch_delay', 'users', 'http_requests', 'rate_active',
-                                            'rate_overall', 'statuses', 'latency_p50', 'latency_p95', 'outcomes')}))
+                requests_log.write(json.dumps(request) + '\n')
+    summary = {k: stage[k] for k in ('rate', 'concurrency', 'users', 'http_requests', 'rate_active', 'statuses',
+                                     'latency_p50', 'latency_p95', 'outcomes')}
+    log.info('RUN END %s: %s', path.parent.name, json.dumps(summary))
     if client.blocked:
-        print(f'Stopped: {client.blocked}. Review access before --resume.', file=sys.stderr)
+        log.critical('STOPPED: %s. Cooldown until %s; review access before --resume.', client.blocked,
+                     state['access_restrictions'][-1]['not_before'])
         return 2
     return 0
 
@@ -369,14 +443,17 @@ def parser():
                      help='--sample: cr_recent_update floor')
     cli.add_argument('--sample-percent', type=float, default=0.5, help='--sample: TABLESAMPLE SYSTEM percent')
     cli.add_argument('--seed', type=int, default=2026)
-    cli.add_argument('--years', type=int, nargs='*', default=[2024, 2025, 2026], help='Year in Books years')
+    cli.add_argument('--years', type=int, nargs='*', default=[2025, 2026], help='Year in Books years')
     cli.add_argument('--max-users', type=positive, help='process at most this many pending users this invocation')
     cli.add_argument('--rate', type=float, default=1.0, help=f'requests per second, globally (max {MAX_RATE:g})')
     cli.add_argument('--concurrency', type=positive, default=2, help='users in flight (and HTTP connections)')
     cli.add_argument('--batch-size', type=positive, default=25, help='users per committed batch')
     cli.add_argument('--batch-delay', type=nonnegative, default=0, help='global pause after each batch, seconds')
-    cli.add_argument('--attempts', type=positive, default=2, help='bounded retries for network/5xx, never challenges')
-    cli.add_argument('--backoff', type=nonnegative, default=10)
+    cli.add_argument('--retries', type=int, default=3, choices=range(0, 6),
+                     help='per-user retry budget for network errors/timeouts and 5xx, never challenges (default 3)')
+    cli.add_argument('--backoff', type=nonnegative, default=5, help='first retry wait; doubles per retry, with jitter')
+    cli.add_argument('--skip-done', action='store_true', help='--ids/--ids-file: skip users already in user_profiles')
+    cli.add_argument('--log-dir', type=Path, help='rotating logs (default: the checkpoint directory)')
     cli.add_argument('--timeout', type=positive, default=30)
     cli.add_argument('--challenge-cooldown', type=nonnegative)
     cli.add_argument('--ignore-cooldown', action='store_true')
@@ -420,7 +497,8 @@ def main(argv=None):
                                        percent=args.sample_percent, seed=args.seed)
                 else:
                     values = args.ids if args.ids is not None else file_ids(args.ids_file)
-                    ids = known_users(conn, list(dict.fromkeys(normalize_id(v, 'user') for v in values)))
+                    ids = known_users(conn, list(dict.fromkeys(normalize_id(v, 'user') for v in values)),
+                                      skip_done=args.skip_done)
                 state = {'version': VERSION, 'write': args.write, 'ids': ids, 'results': {},
                          'created_at': datetime.now(timezone.utc).isoformat(),
                          'selection': {'sample': args.sample, 'min_ratings': args.min_ratings,
@@ -432,7 +510,8 @@ def main(argv=None):
                                   'requests_per_user': f'2-{3 + len(args.years)}'}, indent=2))
                 return 0
             atomic_json(path, state)
-            print(json.dumps({'checkpoint': str(path), 'pending': len(pending(state))}))
+            setup_logging(args.log_dir or path.parent)
+            logging.getLogger(LOGGER).info('checkpoint %s: %s pending', path, len(pending(state)))
             return asyncio.run(run(conn, args, state, path))
     except psycopg.Error as exc:
         print(f'Database operation failed ({type(exc).__name__}); check local configuration and schema.', file=sys.stderr)

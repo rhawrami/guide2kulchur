@@ -31,10 +31,12 @@ def pages_for(user_id):
 class FakeClient:
     """Serves fixture pages; 404 for unknown URLs; a 202 challenge for user 99."""
     instances = []
+    flaky = {}     # url -> number of timeouts before it succeeds
 
     def __init__(self, **kwargs):
         self.kwargs, self.blocked, self.urls, self.holds = kwargs, None, [], []
         self.pages = {**pages_for('7'), repull.profile_url('8'): PRIVATE}
+        self.flaky = dict(FakeClient.flaky)
         FakeClient.instances.append(self)
 
     async def __aenter__(self):
@@ -54,6 +56,9 @@ class FakeClient:
         if url == repull.profile_url('99'):
             self.blocked = ResponseError(202, True)
             raise self.blocked
+        if url in self.flaky and self.flaky[url] > 0:
+            self.flaky[url] -= 1
+            raise asyncio.TimeoutError()
         if url not in self.pages:
             raise ResponseError(404)
         return self.pages[url], {'redirects': 0}
@@ -61,7 +66,7 @@ class FakeClient:
 
 def args(**overrides):
     values = dict(max_users=None, rate=5.0, concurrency=2, batch_size=2, batch_delay=3, years=[2024, 2025],
-                  attempts=1, backoff=0, timeout=5, user_agent=None, challenge_cooldown=None, write=True)
+                  retries=3, backoff=0, timeout=5, user_agent=None, challenge_cooldown=None, write=True)
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -94,7 +99,7 @@ class RowsTests(unittest.TestCase):
         self.assertEqual(profile[12], [None, None, 0, 2339, 871])        # 1..5 stars
         self.assertEqual(profile[13], ['77'])
         self.assertNotIn('text', profile[15].obj[0])                       # quote text stays in false_dmitry
-        self.assertEqual({row[0] for row in built['events']}, {'101', '102', '103', '104', '105', '106'})
+        self.assertEqual({row[0] for row in built['events']}, {'101', '102', '103', '104', '105', '106', '108', '109'})
         self.assertTrue(all(repull.UPSERT_EVENT.count('%s') == len(row) for row in built['events']))
         self.assertEqual(built['years'], [('7', 2025, 205, 1567, 3.71, ['2001', '2002'],
                                            datetime(2026, 11, 26, tzinfo=timezone.utc))])
@@ -151,6 +156,35 @@ class RunTests(unittest.TestCase):
         self.assertEqual(repull.pending(saved), ['99', '8', '404'])
         self.assertEqual(saved['access_restrictions'][0]['status'], 202)
         self.assertNotIn(repull.profile_url('8'), client.urls)   # nothing requested after the challenge
+
+    def test_retries_are_per_request_with_a_per_user_budget(self):
+        FakeClient.flaky = {repull.updates_url('7'): 2}
+        try:
+            _, saved, _, client, _ = self.run_users(['7'])
+            self.assertEqual((saved['results']['7']['status'], saved['results']['7']['retries']), ('success', 2))
+            self.assertEqual(client.urls.count(repull.profile_url('7')), 1)       # only the failing page is retried
+            FakeClient.flaky = {repull.updates_url('7'): 4}
+            _, saved, persist, _, _ = self.run_users(['7'])
+            self.assertEqual(saved['results']['7']['status'], 'failed')          # 1 try + 3 retries, all timed out
+            self.assertEqual(saved['results']['7']['retries'], 3)
+            self.assertEqual(repull.pending(saved), ['7'])
+        finally:
+            FakeClient.flaky = {}
+
+    def test_retry_backoff_doubles(self):
+        retry = repull.Retry(3, 1.0, MagicMock())
+        waits = []
+
+        async def fake_sleep(seconds):
+            waits.append(seconds)
+
+        async def three():
+            for _ in range(3):
+                await retry.wait('profile', 'https://www.goodreads.com/user/show/7', 'TimeoutError')
+        with patch.object(repull.asyncio, 'sleep', fake_sleep), patch.object(repull.random, 'uniform', return_value=1.0):
+            asyncio.run(three())
+        self.assertEqual(waits, [1.0, 2.0, 4.0])
+        self.assertEqual(retry.left, 0)
 
     def test_fetch_only_does_not_write(self):
         _, saved, persist, _, _ = self.run_users(['7'], write=False)
