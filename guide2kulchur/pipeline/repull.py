@@ -245,10 +245,11 @@ ON CONFLICT (update_id) DO UPDATE SET stars = EXCLUDED.stars, has_text = EXCLUDE
     fetched_at = EXCLUDED.fetched_at, action = EXCLUDED.action, shelf = EXCLUDED.shelf'''
 
 UPSERT_YEAR = '''
-INSERT INTO public.user_year_books (user_id, year, books_read, pages_read, avg_rating, book_ids, fetched_at)
-VALUES (%s, %s, %s, %s, %s, %s, %s)
+INSERT INTO public.user_year_books (user_id, year, books_read, pages_read, avg_rating, book_ids, fetched_at, entries)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (user_id, year) DO UPDATE SET books_read = EXCLUDED.books_read, pages_read = EXCLUDED.pages_read,
-    avg_rating = EXCLUDED.avg_rating, book_ids = EXCLUDED.book_ids, fetched_at = EXCLUDED.fetched_at'''
+    avg_rating = EXCLUDED.avg_rating, book_ids = EXCLUDED.book_ids, fetched_at = EXCLUDED.fetched_at,
+    entries = EXCLUDED.entries'''
 
 INSERT_STUBS = '''
 INSERT INTO public.book_stubs (book_id, title, author_id, author_name)
@@ -281,7 +282,7 @@ def rows(record):
                e['group_id'], e['has_text'], fetched_at, e.get('shelf')) for e in record['events']]
     years = [(user_id, y['year'], _nonnegative(y['books_read']), _nonnegative(y['pages_read']),
               y['avg_rating'] if y['avg_rating'] is not None and 0 <= y['avg_rating'] <= 5 else None,
-              [book['book_id'] for book in y['books']], fetched_at) for y in record['year_books']]
+              [book['book_id'] for book in y['books']], fetched_at, y.get('entries')) for y in record['year_books']]
     stubs = {}
     for event in record['events']:
         if event['book_id']:
