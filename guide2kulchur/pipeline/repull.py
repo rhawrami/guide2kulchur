@@ -357,7 +357,7 @@ async def run(conn, args, state, path, *, client_factory=Client):
              args.retries, args.years)
 
     async with client_factory(concurrency=args.concurrency, delay=1 / args.rate, timeout=args.timeout,
-                              user_agent=args.user_agent) as client:
+                              user_agent=args.user_agent, slack=args.pace_slack) as client:
         def flush(final=False):
             if not done or (len(done) < args.batch_size and not final):
                 return
@@ -467,6 +467,8 @@ def parser():
     cli.add_argument('--max-users', type=positive, help='process at most this many pending users this invocation')
     cli.add_argument('--rate', type=float, default=1.0, help=f'requests per second, globally (max {MAX_RATE:g})')
     cli.add_argument('--concurrency', type=positive, default=2, help='users in flight (and HTTP connections)')
+    cli.add_argument('--pace-slack', type=float, default=0.2,
+                     help='make up event-loop lateness: gaps may shrink to (1 - slack)/rate, the average stays <= rate')
     cli.add_argument('--batch-size', type=positive, default=25, help='users per committed batch')
     cli.add_argument('--batch-delay', type=nonnegative, default=0, help='global pause after each batch, seconds')
     cli.add_argument('--retries', type=int, default=3, choices=range(0, 6),
@@ -489,6 +491,8 @@ def main(argv=None):
     args = cli.parse_args(argv)
     if not (0 < args.rate <= MAX_RATE) or not math.isfinite(args.rate):
         cli.error(f'--rate must be in (0, {MAX_RATE:g}]')
+    if not 0 <= args.pace_slack < 1:
+        cli.error('--pace-slack must be in [0, 1)')
     if not 0 < args.sample_percent <= 100:
         cli.error('--sample-percent must be in (0, 100]')
     if any(not 2006 <= year <= 2100 for year in args.years) or len(set(args.years)) != len(args.years):

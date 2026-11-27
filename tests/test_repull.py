@@ -65,7 +65,7 @@ class FakeClient:
 
 
 def args(**overrides):
-    values = dict(max_users=None, rate=5.0, concurrency=2, batch_size=2, batch_delay=3, years=[2024, 2025],
+    values = dict(max_users=None, rate=5.0, concurrency=2, batch_size=2, batch_delay=3, years=[2024, 2025], pace_slack=0.2,
                   retries=3, backoff=0, timeout=5, user_agent=None, challenge_cooldown=None, write=True)
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -219,6 +219,24 @@ class PacerAndCliTests(unittest.TestCase):
             return time.monotonic() - started
         self.assertGreaterEqual(asyncio.run(scenario()), 0.15)
 
+    def test_slack_keeps_the_average_rate_despite_late_wakeups(self):
+        async def scenario(slack):
+            client = Client(concurrency=1, delay=0.02, slack=slack)
+            started, stamps = time.monotonic(), []
+            for _ in range(40):
+                await client.pace()
+                stamps.append(time.monotonic())
+                time.sleep(0.004)          # event loop busy (parsing) right after each slot
+            gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+            return stamps[-1] - stamps[0], min(gaps)
+        strict, _ = asyncio.run(scenario(0))
+        anchored, shortest = asyncio.run(scenario(0.2))
+        self.assertGreaterEqual(anchored, 39 * 0.02 - 0.005)     # never faster than 1/delay on average
+        self.assertLess(anchored, strict)
+        self.assertGreaterEqual(shortest, 0.8 * 0.02 - 0.002)
+        with self.assertRaises(ValueError):
+            Client(slack=1)
+
     def test_redirect_hops_are_paced(self):
         from contextlib import asynccontextmanager
         responses = {'https://www.goodreads.com/user/show/7': (301, {'Location': '/user/show/7-example'}, ''),
@@ -253,7 +271,7 @@ class PacerAndCliTests(unittest.TestCase):
     def test_cli_validation_is_offline(self):
         with patch.object(repull, 'database') as database:
             for argv in (['--sample', '5', '--rate', '6'], ['--sample', '5', '--rate', '0'],
-                         ['--sample', '5', '--years', '2025', '2025'], ['--sample', '5', '--ignore-cooldown']):
+                         ['--sample', '5', '--years', '2025', '2025'], ['--sample', '5', '--pace-slack', '1'], ['--sample', '5', '--ignore-cooldown']):
                 with self.subTest(argv=argv), self.assertRaises(SystemExit), patch('sys.stderr'):
                     repull.main(argv)
             with self.assertRaises(SystemExit), patch('sys.stdout'):

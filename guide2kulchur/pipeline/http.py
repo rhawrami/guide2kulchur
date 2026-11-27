@@ -104,8 +104,12 @@ class CheckedSession:
 
 
 class Client:
-    def __init__(self, *, concurrency=1, delay=5, timeout=30, user_agent=None, trace_configs=None):
-        self.concurrency, self.delay, self.timeout = concurrency, delay, timeout
+    def __init__(self, *, concurrency=1, delay=5, timeout=30, user_agent=None, trace_configs=None, slack=0.0):
+        # slack > 0 schedules each slot from the previous *scheduled* slot, so event-loop lateness does
+        # not lower the rate; the average stays <= 1/delay and no gap is shorter than (1 - slack) * delay.
+        if not 0 <= slack < 1:
+            raise ValueError('slack must be in [0, 1)')
+        self.concurrency, self.delay, self.timeout, self.slack = concurrency, delay, timeout, slack
         self.trace_configs = list(trace_configs or [])
         # One fixed profile for every run and request (G2K_USER_AGENT or --user-agent overrides).
         self.headers = default_headers(user_agent)
@@ -136,7 +140,11 @@ class Client:
             # A response from another in-flight request may have blocked the run.
             if self.blocked:
                 raise self.blocked
-            self.next_request = time.monotonic() + self.delay
+            now = time.monotonic()
+            if self.slack and self.next_request > self.not_before and now - self.next_request < self.delay:
+                self.next_request = max(self.next_request + self.delay, now + self.delay * (1 - self.slack))
+            else:   # strict spacing: after idle time, after a hold(), and when slack is 0
+                self.next_request = now + self.delay
 
     def hold(self, seconds):
         """Pause every future request for `seconds` (e.g. between batches) without draining workers."""
