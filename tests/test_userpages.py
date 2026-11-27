@@ -6,7 +6,7 @@ from bs4 import BeautifulSoup
 
 from guide2kulchur.engineer.recruits import FalseBardiya
 from guide2kulchur.pipeline.userpages import (
-    parse_profile, parse_rating_distribution, parse_title, parse_updates, parse_year_in_books,
+    is_author_layout, parse_author_layout, parse_profile, parse_rating_distribution, parse_title, parse_updates, parse_year_in_books,
     rating_distribution_url, updates_url, year_in_books_url)
 
 FIXTURES = Path(__file__).parent / 'fixtures'
@@ -55,6 +55,21 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(first, {'id': '555', 'text': 'A synthetic line.', 'author': 'Some Author', 'author_id': '42',
                                  'work_id': '900', 'likes': 1001, 'tags': ['books', 'time']})
         self.assertEqual((unlinked['author'], unlinked['author_id'], unlinked['likes']), ('Unlinked Writer', None, 2))
+
+    def test_author_layout(self):
+        html = read('user_profile_author_layout.html')
+        soup = BeautifulSoup(html, 'lxml')
+        self.assertTrue(is_author_layout(soup))
+        self.assertFalse(is_author_layout(BeautifulSoup(read('user_profile_extras.html'), 'lxml')))
+        self.assertEqual(parse_author_layout(soup, 7), {
+            'user_name': 'Example Writer', 'rating': 4.39, 'rating_count': 1319, 'review_count': 24,
+            'friend_count': 66, 'follower_count': 2})
+        with self.assertRaises(ValueError):
+            parse_author_layout(soup, 70)          # stats link to another user's shelves
+        profile = parse_profile(html)
+        self.assertEqual(profile['shelves'], [{'name': 'to-read', 'count': 148, 'exclusive': True},
+                                              {'name': 'read', 'count': 417, 'exclusive': True},
+                                              {'name': 'book-club', 'count': 2, 'exclusive': False}])
 
     def test_missing_sections_are_empty_not_guessed(self):
         profile = parse_profile(read('user.html'))

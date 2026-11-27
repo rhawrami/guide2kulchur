@@ -34,8 +34,9 @@ from .common import add_database, add_mode, atomic_json, database, nonnegative, 
 from .http import DEFAULT_CHALLENGE_COOLDOWN, Client, ResponseError
 from .runner import cooldown_remaining
 from .sources import file_ids, normalize_id
-from .userpages import (parse_profile, parse_rating_distribution, parse_updates, parse_year_in_books,
-                        profile_url, rating_distribution_url, updates_url, year_in_books_url)
+from .userpages import (is_author_layout, parse_author_layout, parse_profile, parse_rating_distribution,
+                        parse_updates, parse_year_in_books, profile_url, rating_distribution_url, updates_url,
+                        year_in_books_url)
 
 MAX_RATE = 5.0            # pages/s agreed for the 2026 pilot; raise only deliberately
 TERMINAL = {'success', 'private', 'missing'}
@@ -60,12 +61,16 @@ def legacy_fields(html, user_id):
     main = soup.find('div', class_='mainContentFloat')
     if main is None or main.find('div', class_='leftContainer') is None:
         raise ValueError('Unrecognized profile page')
-    user = FalseBardiya()
-    user.user_url = profile_url(user_id)
-    user._soup, user._info_main = soup, main
-    user._info_left = main.find('div', class_='leftContainer')
-    user._info_right = main.find('div', class_='rightContainer')
-    data = user.get_all_data()
+    if is_author_layout(soup):
+        # Only the columns this layout shows (LEGACY_AUTHOR_COLUMNS); the rest keep their 2025 values.
+        data = {'user_id': str(user_id), 'layout': 'author', **parse_author_layout(soup, user_id)}
+    else:
+        user = FalseBardiya()
+        user.user_url = profile_url(user_id)
+        user._soup, user._info_main = soup, main
+        user._info_left = main.find('div', class_='leftContainer')
+        user._info_right = main.find('div', class_='rightContainer')
+        data = user.get_all_data()
     if data.get('user_id') != str(user_id) or not data.get('user_name'):
         raise ValueError('Parser returned missing or mismatched required fields')
     # Same sanitizing as BatchUserPuller: domain types reject these values.
@@ -189,6 +194,13 @@ LEGACY_COLUMNS = (('user_name', 'user_name'), ('img_url', 'image_url'), ('rating
 UPDATE_LEGACY = ('UPDATE public.false_dmitry SET '
                  + ', '.join(f'{column} = %s' for column, _ in LEGACY_COLUMNS) + ' WHERE user_id = %s')
 
+# Author-layout member pages ('Name (Author of X)') show only these; other columns are left as they were.
+LEGACY_AUTHOR_COLUMNS = (('user_name', 'user_name'), ('rating', 'rating'), ('rating_count', 'rating_count'),
+                         ('review_count', 'review_count'), ('follower_count', 'follower_count'),
+                         ('friend_count', 'friend_count'))
+UPDATE_LEGACY_AUTHOR = ('UPDATE public.false_dmitry SET '
+                        + ', '.join(f'{column} = %s' for column, _ in LEGACY_AUTHOR_COLUMNS) + ' WHERE user_id = %s')
+
 UPSERT_PROFILE = '''
 INSERT INTO public.user_profiles (user_id, fetched_at, handle, location, total_books, shelves, featured_shelf,
     challenge_year, challenge_read, challenge_goal, is_librarian, ranks, rating_dist, group_ids,
@@ -253,8 +265,10 @@ def rows(record):
     for year in record['year_books']:
         for book in year['books']:
             stubs.setdefault(book['book_id'], (book['title'], None, book['author_name']))
-    legacy_row = tuple(legacy[key] for _, key in LEGACY_COLUMNS) + (user_id,)
-    return {'legacy': legacy_row, 'profile': profile_row, 'events': events, 'years': years, 'stubs': stubs}
+    author = legacy.get('layout') == 'author'
+    legacy_row = tuple(legacy[key] for _, key in (LEGACY_AUTHOR_COLUMNS if author else LEGACY_COLUMNS)) + (user_id,)
+    return {'legacy': None if author else legacy_row, 'legacy_author': legacy_row if author else None,
+            'profile': profile_row, 'events': events, 'years': years, 'stubs': stubs}
 
 
 def persist(conn, records):
@@ -267,7 +281,10 @@ def persist(conn, records):
         for book_id, values in item['stubs'].items():
             stubs.setdefault(book_id, values)
     with conn.transaction(), conn.cursor() as cursor:
-        cursor.executemany(UPDATE_LEGACY, [item['legacy'] for item in prepared])
+        if legacy := [item['legacy'] for item in prepared if item['legacy']]:
+            cursor.executemany(UPDATE_LEGACY, legacy)
+        if legacy_author := [item['legacy_author'] for item in prepared if item['legacy_author']]:
+            cursor.executemany(UPDATE_LEGACY_AUTHOR, legacy_author)
         cursor.executemany(UPSERT_PROFILE, [item['profile'] for item in prepared])
         if events := [event for item in prepared for event in item['events']]:
             cursor.executemany(UPSERT_EVENT, events)
@@ -374,6 +391,8 @@ async def run(conn, args, state, path, *, client_factory=Client):
                     data = await collect_user(client, metrics, user_id, args.years, retry)
                     record = {'id': user_id, 'status': 'success', 'data': data,
                               'events': len(data['events']), 'years': len(data['year_books'])}
+                    if layout := data['legacy'].get('layout'):
+                        record['layout'] = layout
                     if other := [e['phrase'] for e in data['events'] if e['action'] == 'other']:
                         record['other_phrases'] = other[:5]   # local diagnostics only
                 except PrivateProfile:

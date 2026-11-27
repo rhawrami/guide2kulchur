@@ -77,7 +77,12 @@ def parse_title(title, name=None):
 def parse_shelves(soup):
     shelves = []
     container = soup.find('div', id='shelves')
-    for link in container.select('a.userShowPageShelfListItem') if container else []:
+    if container:
+        links = container.select('a.userShowPageShelfListItem')
+    else:   # author layout: a plain "Name's Bookshelves" box (a partial list)
+        box = _box(soup, r"Bookshelves$")
+        links = box.select('a[href*="/review/list/"]') if box else []
+    for link in links:
         query = parse_qs(urlparse(link.get('href', '')).query)
         kind = 'shelf' if 'shelf' in query else 'tag' if 'tag' in query else None
         count = re.search(r'\(' + _NUMBER + r'\)\s*$', _text(link))
@@ -172,10 +177,39 @@ def parse_quotes(soup):
     return [quote for quote in quotes if quote['text']]
 
 
+def is_author_layout(soup):
+    """Members who are also Goodreads authors can get the author layout ('Name (Author of X)')."""
+    return soup.find('h1', class_='authorName') is not None and soup.find('div', class_='profilePageUserStatsInfo') is None
+
+
+def parse_author_layout(soup, user_id):
+    """The legacy columns an author-layout member page still shows; others are absent, not empty."""
+    stats = {'user_name': _text(soup.find('h1', class_='authorName')) or None,
+             'rating': None, 'rating_count': None, 'review_count': None}
+    verified = False
+    for line in soup.select('div.leftContainer div.smallText'):
+        for link in line.find_all('a'):
+            text, href = _text(link), link.get('href', '')
+            if match := re.fullmatch(_NUMBER + r' ratings?', text):
+                stats['rating_count'] = _int(match.group(1))
+                verified = verified or bool(re.match(rf'/review/list/{re.escape(str(user_id))}(\?|$)', href))
+            elif match := re.fullmatch(_NUMBER + r' reviews?', text):
+                stats['review_count'] = _int(match.group(1))
+            elif match := re.fullmatch(r'avg rating:\s*(\d+(?:\.\d+)?)', text):
+                stats['rating'] = float(match.group(1))
+    if not verified:
+        raise ValueError('Author-layout page does not link to this user\'s shelves')
+    for key, pattern in (('friend_count', r"Friends \(" + _NUMBER + r"\)$"),
+                         ('follower_count', r"Followers \(" + _NUMBER + r"\)$")):
+        heading = next((m for h in soup.find_all('h2') if (m := re.search(pattern, _text(h)))), None)
+        stats[key] = _int(heading.group(1)) if heading else None
+    return stats
+
+
 def parse_profile(html):
     """Fields from /user/show/{id} that the legacy FalseDmitry/FalseBardiya parser does not keep."""
     soup = BeautifulSoup(html, 'lxml')
-    name = soup.find('h1', class_='userProfileName')
+    name = soup.find('h1', class_='userProfileName') or soup.find('h1', class_='authorName')
     result = parse_title(_text(soup.title) if soup.title else '', _text(name) or None)
     result.update({
         'shelves': parse_shelves(soup),

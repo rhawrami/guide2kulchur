@@ -106,6 +106,20 @@ class RowsTests(unittest.TestCase):
         self.assertEqual(built['stubs']['2001'], ('Short', None, 'Writer'))
         self.assertEqual(built['stubs']['1001'][:2], ('Book A', '42'))
 
+    def test_author_layout_updates_only_shown_columns(self):
+        html = read('user_profile_author_layout.html')
+        record = {**self.record(), 'legacy': repull.legacy_fields(html, '7'), 'profile': repull.parse_profile(html)}
+        self.assertEqual(record['legacy']['layout'], 'author')
+        built = repull.rows(record)
+        self.assertIsNone(built['legacy'])
+        self.assertEqual(built['legacy_author'], ('Example Writer', 4.39, 1319, 24, 2, 66, '7'))
+        self.assertEqual(repull.UPDATE_LEGACY_AUTHOR.count('%s'), len(built['legacy_author']))
+        conn = MagicMock()
+        cursor = conn.cursor.return_value.__enter__.return_value
+        repull.persist(conn, [record])
+        statements = [call.args[0] for call in cursor.executemany.call_args_list]
+        self.assertEqual(statements[:2], [repull.UPDATE_LEGACY_AUTHOR, repull.UPSERT_PROFILE])
+
     def test_persist_one_transaction(self):
         conn = MagicMock()
         cursor = conn.cursor.return_value.__enter__.return_value
