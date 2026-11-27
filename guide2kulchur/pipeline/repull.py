@@ -131,12 +131,14 @@ class Retry:
         await asyncio.sleep(delay)
 
 
-async def get(client, metrics, kind, url, *, allow_missing=False, retry=None):
+async def get(client, metrics, kind, url, *, allow_missing=False, retry=None, diagnostics=None):
     while True:
         started = time.monotonic()
         try:
-            text, diagnostics = await client.get_page(url)
-            metrics.add(kind, 200, time.monotonic() - started, diagnostics.get('redirects', 0), len(text))
+            text, found = await client.get_page(url)
+            metrics.add(kind, 200, time.monotonic() - started, found.get('redirects', 0), len(text))
+            if diagnostics is not None:
+                diagnostics.update(found)
             return text
         except ResponseError as exc:
             metrics.add(kind, exc.status, time.monotonic() - started, (exc.diagnostics or {}).get('redirects', 0))
@@ -153,9 +155,31 @@ async def get(client, metrics, kind, url, *, allow_missing=False, retry=None):
         await retry.wait(kind, url, type(error).__name__ if not isinstance(error, ResponseError) else str(error))
 
 
-async def collect_user(client, metrics, user_id, years, retry=None):
-    """All pages for one user. Raises PrivateProfile, ResponseError, or a parse/network error."""
-    html = await get(client, metrics, 'profile', profile_url(user_id), retry=retry)
+def guess_slug(name):
+    """'Rebecca M.' -> 'rebecca-m' (Goodreads' /user/show/{id}-{slug}); None when unsure (non-ASCII)."""
+    if not name or not name.isascii():
+        return None
+    return re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')[:100] or None
+
+
+async def collect_user(client, metrics, user_id, years, retry=None, name=None):
+    """All pages for one user. Raises PrivateProfile, ResponseError, or a parse/network error.
+
+    With a known name, the profile is requested at its slugged URL: a right guess saves the
+    /user/show/{id} -> /user/show/{id}-{slug} redirect; a wrong one is redirected (same cost as no guess).
+    """
+    guess, diagnostics = guess_slug(name), {}
+    try:
+        html = await get(client, metrics, 'profile', f'{profile_url(user_id)}-{guess}' if guess else profile_url(user_id),
+                         retry=retry, diagnostics=diagnostics)
+    except ResponseError as exc:
+        if not (guess and exc.missing):
+            raise
+        guess = None   # never let a guessed URL decide that a user is missing
+        html = await get(client, metrics, 'profile', profile_url(user_id), retry=retry, diagnostics=diagnostics)
+    found = re.fullmatch(rf'/user/show/{re.escape(str(user_id))}-([^/]+)', diagnostics.get('path') or '')
+    slug = {'guess': 'none' if not guess else 'hit' if not diagnostics.get('redirects') else 'miss',
+            'actual': found.group(1) if found else None}
     legacy = legacy_fields(html, user_id)
     profile = parse_profile(html)
     updates = await get(client, metrics, 'updates', updates_url(user_id), allow_missing=True, retry=retry)
@@ -172,7 +196,7 @@ async def collect_user(client, metrics, user_id, years, retry=None):
                              allow_missing=True, retry=retry)
             if page and (parsed := parse_year_in_books(page, year))['found']:
                 year_books.append(parsed)
-    return {'user_id': str(user_id), 'fetched_at': datetime.now(timezone.utc), 'legacy': legacy,
+    return {'user_id': str(user_id), 'fetched_at': datetime.now(timezone.utc), 'legacy': legacy, 'slug': slug,
             'profile': profile, 'events': events, 'rating_dist': distribution, 'year_books': year_books}
 
 
@@ -307,6 +331,15 @@ def sample_users(conn, limit, *, min_ratings, active_since, percent, seed):
     return [row[0] for row in conn.execute(query, (percent, seed, min_ratings, active_since, active_since, limit))]
 
 
+def user_names(conn, ids):
+    """Stored display names (for slug guesses), in bounded chunks."""
+    names = {}
+    for start in range(0, len(ids), 5000):
+        names.update(conn.execute('SELECT user_id, user_name FROM public.false_dmitry WHERE user_id = ANY(%s)',
+                                  (ids[start:start + 5000],)).fetchall())
+    return names
+
+
 def known_users(conn, ids, *, skip_done=False):
     query = 'SELECT f.user_id FROM public.false_dmitry f WHERE f.user_id = ANY(%s)'
     if skip_done:
@@ -349,6 +382,7 @@ async def run(conn, args, state, path, *, client_factory=Client):
                                            'retries': args.retries, 'years': args.years,
                                            'started_at': datetime.now(timezone.utc).isoformat(), 'users': len(queue)}
     iterator = iter(queue)
+    names = user_names(conn, queue) if args.guess_slugs else {}
     cooldown = args.challenge_cooldown if args.challenge_cooldown is not None else DEFAULT_CHALLENGE_COOLDOWN['user']
     counter = {'batch': 0, 'users': 0, 'requests': 0, 'at': time.monotonic()}
     halt = []   # a DB failure: stop taking users, do not acknowledge anything further
@@ -373,8 +407,9 @@ async def run(conn, args, state, path, *, client_factory=Client):
             now, hits = time.monotonic(), len(metrics.requests) + sum(r[4] for r in metrics.requests)
             counter['batch'] += 1
             counter['users'] += len(batch)
-            log.info('batch %s: %s users %s | %s HTTP in %.1fs = %.2f/s | DB %.2fs | run %s/%s users, %.2f users/s',
+            log.info('batch %s: %s users %s | slug hits %s | %s HTTP in %.1fs = %.2f/s | DB %.2fs | run %s/%s users, %.2f users/s',
                      counter['batch'], len(batch), dict(Counter(r['status'] for r in batch)),
+                     sum(r.get('slug') == 'hit' for r in batch),
                      hits - counter['requests'], now - counter['at'], (hits - counter['requests']) / max(1e-9, now - counter['at']),
                      now - started, counter['users'], len(queue), counter['users'] / max(1e-9, now - metrics.started))
             counter['requests'], counter['at'] = hits, now
@@ -388,9 +423,11 @@ async def run(conn, args, state, path, *, client_factory=Client):
                     return
                 retry = Retry(args.retries, args.backoff, log)
                 try:
-                    data = await collect_user(client, metrics, user_id, args.years, retry)
-                    record = {'id': user_id, 'status': 'success', 'data': data,
+                    data = await collect_user(client, metrics, user_id, args.years, retry, names.get(user_id))
+                    record = {'id': user_id, 'status': 'success', 'data': data, 'slug': data['slug']['guess'],
                               'events': len(data['events']), 'years': len(data['year_books'])}
+                    if data['slug']['guess'] == 'miss':
+                        record['slug_actual'] = data['slug']['actual']   # local diagnostics for the guess rule
                     if layout := data['legacy'].get('layout'):
                         record['layout'] = layout
                     if other := [e['phrase'] for e in data['events'] if e['action'] == 'other']:
@@ -427,6 +464,8 @@ async def run(conn, args, state, path, *, client_factory=Client):
         if halt:
             raise halt[0]
         flush(final=True)
+        stage['slug_guesses'] = dict(Counter(state['results'][item].get('slug', 'none') for item in queue
+                                             if state['results'].get(item, {}).get('status') == 'success'))
         stage.update(metrics.summary(), finished_at=datetime.now(timezone.utc).isoformat(),
                      outcomes=dict(Counter(state['results'].get(item, {}).get('status', 'pending') for item in queue)))
         if client.blocked:
@@ -441,7 +480,7 @@ async def run(conn, args, state, path, *, client_factory=Client):
         with open(path.with_name('requests.jsonl'), 'a') as requests_log:
             for request in metrics.requests:
                 requests_log.write(json.dumps(request) + '\n')
-    summary = {k: stage[k] for k in ('rate', 'concurrency', 'users', 'http_requests', 'rate_active', 'statuses',
+    summary = {k: stage[k] for k in ('rate', 'concurrency', 'users', 'http_requests', 'rate_active', 'statuses', 'slug_guesses',
                                      'latency_p50', 'latency_p95', 'outcomes')}
     log.info('RUN END %s: %s', path.parent.name, json.dumps(summary))
     if client.blocked:
@@ -474,6 +513,8 @@ def parser():
     cli.add_argument('--retries', type=int, default=3, choices=range(0, 6),
                      help='per-user retry budget for network errors/timeouts and 5xx, never challenges (default 3)')
     cli.add_argument('--backoff', type=nonnegative, default=5, help='first retry wait; doubles per retry, with jitter')
+    cli.add_argument('--no-guess-slugs', dest='guess_slugs', action='store_false',
+                     help='request /user/show/{id} instead of guessing /user/show/{id}-{slug} from the stored name')
     cli.add_argument('--skip-done', action='store_true', help='--ids/--ids-file: skip users already in user_profiles')
     cli.add_argument('--log-dir', type=Path, help='rotating logs (default: the checkpoint directory)')
     cli.add_argument('--timeout', type=positive, default=30)

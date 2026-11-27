@@ -35,7 +35,7 @@ class FakeClient:
 
     def __init__(self, **kwargs):
         self.kwargs, self.blocked, self.urls, self.holds = kwargs, None, [], []
-        self.pages = {**pages_for('7'), repull.profile_url('8'): PRIVATE}
+        self.pages = {**pages_for('7'), repull.profile_url('8'): PRIVATE, **getattr(FakeClient, 'extra', {})}
         self.flaky = dict(FakeClient.flaky)
         FakeClient.instances.append(self)
 
@@ -66,7 +66,7 @@ class FakeClient:
 
 def args(**overrides):
     values = dict(max_users=None, rate=5.0, concurrency=2, batch_size=2, batch_delay=3, years=[2024, 2025], pace_slack=0.2,
-                  retries=3, backoff=0, timeout=5, user_agent=None, challenge_cooldown=None, write=True)
+                  retries=3, backoff=0, timeout=5, user_agent=None, challenge_cooldown=None, write=True, guess_slugs=False)
     values.update(overrides)
     return SimpleNamespace(**values)
 
@@ -201,6 +201,32 @@ class RunTests(unittest.TestCase):
             asyncio.run(three())
         self.assertEqual(waits, [1.0, 2.0, 4.0])
         self.assertEqual(retry.left, 0)
+
+    def test_slug_guesses(self):
+        self.assertEqual(repull.guess_slug('Rebecca M.'), 'rebecca-m')
+        self.assertEqual(repull.guess_slug('  Julia  Pierson '), 'julia-pierson')
+        self.assertIsNone(repull.guess_slug('María'))            # rule for non-ASCII names unknown
+        self.assertIsNone(repull.guess_slug('...'))
+        with patch.object(repull, 'user_names', return_value={'7': 'Example Reader', '8': 'Wrong Name', '404': 'Gone'}):
+            FakeClient.instances.clear()
+            state = {'version': 1, 'write': True, 'ids': ['7', '8', '404'], 'results': {}}
+            with tempfile.TemporaryDirectory() as tmp, patch.object(repull, 'persist'):
+                path = Path(tmp) / 'checkpoint.json'
+                pages = {repull.profile_url('7') + '-example-reader': read('user_profile_extras.html'),
+                         repull.profile_url('8'): PRIVATE}
+                with patch.object(FakeClient, 'extra', pages, create=True):
+                    asyncio.run(repull.run(MagicMock(), args(guess_slugs=True, concurrency=1), state, path,
+                                           client_factory=FakeClient))
+                saved = json.loads(path.read_text())
+        client = FakeClient.instances[0]
+        self.assertEqual({k: v['status'] for k, v in saved['results'].items()},
+                         {'7': 'success', '8': 'private', '404': 'missing'})
+        self.assertEqual(saved['results']['7']['slug'], 'hit')
+        # A guessed URL's 404 falls back to the plain URL before anything is called missing.
+        self.assertEqual([u for u in client.urls if '/user/show/' in u],
+                         [repull.profile_url('7') + '-example-reader', repull.profile_url('8') + '-wrong-name',
+                          repull.profile_url('8'), repull.profile_url('404') + '-gone', repull.profile_url('404')])
+        self.assertEqual(saved['stages'][0]['slug_guesses'], {'hit': 1})
 
     def test_fetch_only_does_not_write(self):
         _, saved, persist, _, _ = self.run_users(['7'], write=False)
