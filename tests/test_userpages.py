@@ -113,8 +113,9 @@ class UpdatesTests(unittest.TestCase):
 class YearAndDistributionTests(unittest.TestCase):
     def test_year_in_books_dedupes_and_reports_truncation(self):
         year = parse_year_in_books(read('year_in_books.html'), 2025)
-        self.assertEqual({k: year[k] for k in ('found', 'books_read', 'pages_read', 'avg_rating', 'listed')},
-                         {'found': True, 'books_read': 205, 'pages_read': 1567, 'avg_rating': 3.71, 'listed': 2})
+        self.assertEqual({k: year[k] for k in ('found', 'books_read', 'pages_read', 'avg_rating', 'listed', 'entries')},
+                         {'found': True, 'books_read': 205, 'pages_read': 1567, 'avg_rating': 3.71, 'listed': 2,
+                          'entries': 3})
         self.assertEqual(year['books'], [{'book_id': '2001', 'title': 'Short', 'author_name': 'Writer'},
                                          {'book_id': '2002', 'title': 'Stand by Me', 'author_name': 'Two Writers'}])
         self.assertFalse(parse_year_in_books(read('year_in_books.html'), 2024)['found'])

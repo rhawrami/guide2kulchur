@@ -104,7 +104,7 @@ class RowsTests(unittest.TestCase):
         self.assertEqual(next(row for row in built['events'] if row[0] == '110')[-1], 'physical-tbr')
         self.assertTrue(all(repull.UPSERT_EVENT.count('%s') == len(row) for row in built['events']))
         self.assertEqual(built['years'], [('7', 2025, 205, 1567, 3.71, ['2001', '2002'],
-                                           datetime(2026, 11, 26, tzinfo=timezone.utc))])
+                                           datetime(2026, 11, 26, tzinfo=timezone.utc), 3)])
         self.assertEqual(built['stubs']['2001'], ('Short', None, 'Writer'))
         self.assertEqual(built['stubs']['1001'][:2], ('Book A', '42'))
 

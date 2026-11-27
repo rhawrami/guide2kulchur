@@ -3,7 +3,7 @@
 profile           /user/show/{id}                          extra fields the legacy parser skips
 updates           /user/delayable_user_show/{id}           the "Recent Updates" fragment the profile
                                                            page loads with one GET (no interaction)
-year_in_books     /user/year_in_books/{year}/{id}          books marked read that year (up to ~100 shown)
+year_in_books     /user/year_in_books/{year}/{id}          books marked read that year (at most 99 shown)
 rating_distribution /user/rating_distribution/{id}         the user's 5..1 star rating counts
 
 Every parser is pure (HTML text in, plain data out) and returns None/empty values instead of
@@ -320,11 +320,13 @@ def parse_updates(html, user_id):
 # Year in Books -------------------------------------------------------------------------
 
 def parse_year_in_books(html, year):
-    """Books shown as read in one year. Goodreads lists about 100 at most: compare `listed` with `books_read`."""
+    """Books shown as read in one year. The page shows at most 99 covers (`entries`, before de-duplication):
+    entries == 99 with books_read > entries means capped; small gaps are Goodreads' own count (re-reads)."""
     soup = BeautifulSoup(html, 'lxml')
     text = _text(soup)
     books, seen = [], set()
-    for node in soup.select('div.bookCovers [data-resource-type="Book"][data-resource-id]'):
+    nodes = soup.select('div.bookCovers [data-resource-type="Book"][data-resource-id]')
+    for node in nodes:
         book_id = node['data-resource-id']
         if book_id in seen:
             continue
@@ -345,7 +347,7 @@ def parse_year_in_books(html, year):
     return {'year': int(year), 'found': bool(shown), 'books_read': _int(read.group(1)) if read else None,
             'pages_read': _int(pages.group(1)) if pages else None,
             'avg_rating': float(average.group(1)) if average else None,
-            'books': books, 'listed': len(books)}
+            'books': books, 'listed': len(books), 'entries': len(nodes)}
 
 
 # Rating distribution -------------------------------------------------------------------
