@@ -5,6 +5,7 @@ across all workers. Workers stream users continuously (no idle batch tails); fin
 are committed every --batch-size users, one transaction per batch, and only then marked done
 in the local checkpoint. A challenge/rate limit stops new requests at once; unfinished users
 stay pending. Preview by default; --fetch-only fetches without writing; --write writes.
+Exit codes: 0 done, 1 error, 2 challenge/rate limit (stop), 3 database unavailable (resumable).
 """
 import argparse
 import asyncio
@@ -513,6 +514,10 @@ def main(argv=None):
             setup_logging(args.log_dir or path.parent)
             logging.getLogger(LOGGER).info('checkpoint %s: %s pending', path, len(pending(state)))
             return asyncio.run(run(conn, args, state, path))
+    except psycopg.OperationalError as exc:
+        # Lost connection / server restart (e.g. AdminShutdown): transient, pending users kept.
+        print(f'Database unavailable ({type(exc).__name__}); pending users kept, safe to --resume.', file=sys.stderr)
+        return 3
     except psycopg.Error as exc:
         print(f'Database operation failed ({type(exc).__name__}); check local configuration and schema.', file=sys.stderr)
         return 1

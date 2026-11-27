@@ -227,6 +227,13 @@ class PacerAndCliTests(unittest.TestCase):
                 await client.get_page('https://www.goodreads.com/user/show/8')
         asyncio.run(scenario())
 
+    def test_database_outage_exits_resumable(self):
+        import psycopg
+        with tempfile.TemporaryDirectory() as tmp, patch('sys.stderr'):
+            for error, code in ((psycopg.errors.AdminShutdown('restart'), 3), (psycopg.errors.CheckViolation('bad'), 1)):
+                with self.subTest(code=code), patch.object(repull, 'database', side_effect=error):
+                    self.assertEqual(repull.main(['--ids', '7', '--write', '--checkpoint', f'{tmp}/{code}/c.json']), code)
+
     def test_cli_validation_is_offline(self):
         with patch.object(repull, 'database') as database:
             for argv in (['--sample', '5', '--rate', '6'], ['--sample', '5', '--rate', '0'],
