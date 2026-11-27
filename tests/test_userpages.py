@@ -67,7 +67,9 @@ class ProfileTests(unittest.TestCase):
 class UpdatesTests(unittest.TestCase):
     def test_events(self):
         events = {e['update_id']: e for e in parse_updates(read('user_updates.html'), 7)}
-        self.assertEqual(set(events), {'101', '102', '103', '104', '105', '106'})  # 107 is another user's
+        self.assertEqual(set(events), {'101', '102', '103', '104', '105', '106', '108', '109'})  # 107 is another user's
+        self.assertEqual((events['108']['action'], events['108']['book_id']), ('did_not_finish', '1008'))
+        self.assertEqual((events['109']['action'], events['109']['book_id']), ('voted', '1009'))
         rated = events['101']
         self.assertEqual((rated['action'], rated['stars'], rated['book_id'], rated['author_id'], rated['book_title']),
                          ('rated', 4.0, '1001', '42', 'Book A'))

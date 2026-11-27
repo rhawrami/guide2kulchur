@@ -202,6 +202,9 @@ ACTIONS = [
     (r'^is \d+% done', 'progress'),
     (r'^reviewed', 'reviewed'),
     (r'^joined the group', 'joined_group'),
+    (r'^did not finish', 'did_not_finish'),
+    (r'^entered a giveaway', 'entered_giveaway'),
+    (r'^voted for', 'voted'),             # Goodreads Choice Awards votes
 ]
 
 
