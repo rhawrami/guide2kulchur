@@ -1,5 +1,6 @@
--- RAN:
-    -- FRI Nov 27 2026
+-- DRAFT (2026-11-27): NOT APPLIED; awaiting approval.
+-- After applying: the re-pull writes user_year_books.entries once UPSERT_YEAR includes it
+-- (parse_year_in_books already returns `entries`).
 
 -- 1) book_stubs -> alexandria edition mapping (offline; no book-page requests).
 --    Filled by scripts/enrichment/match_book_stubs.py from normalized title + author (author_id
