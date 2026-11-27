@@ -215,10 +215,10 @@ ON CONFLICT (user_id) DO UPDATE SET fetched_at = EXCLUDED.fetched_at, handle = E
 
 UPSERT_EVENT = '''
 INSERT INTO public.user_book_events (update_id, user_id, event_at, action, book_id, author_id, stars,
-    progress_page, progress_percent, group_id, has_text, fetched_at)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    progress_page, progress_percent, group_id, has_text, fetched_at, shelf)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (update_id) DO UPDATE SET stars = EXCLUDED.stars, has_text = EXCLUDED.has_text,
-    fetched_at = EXCLUDED.fetched_at'''
+    fetched_at = EXCLUDED.fetched_at, action = EXCLUDED.action, shelf = EXCLUDED.shelf'''
 
 UPSERT_YEAR = '''
 INSERT INTO public.user_year_books (user_id, year, books_read, pages_read, avg_rating, book_ids, fetched_at)
@@ -254,7 +254,7 @@ def rows(record):
     events = [(e['update_id'], user_id, e['event_at'], e['action'], e['book_id'], e['author_id'],
                e['stars'] if e['stars'] and 0.5 <= e['stars'] <= 5 else None, _nonnegative(e['progress_page']),
                e['progress_percent'] if isinstance(e['progress_percent'], int) and 0 <= e['progress_percent'] <= 100 else None,
-               e['group_id'], e['has_text'], fetched_at) for e in record['events']]
+               e['group_id'], e['has_text'], fetched_at, e.get('shelf')) for e in record['events']]
     years = [(user_id, y['year'], _nonnegative(y['books_read']), _nonnegative(y['pages_read']),
               y['avg_rating'] if y['avg_rating'] is not None and 0 <= y['avg_rating'] <= 5 else None,
               [book['book_id'] for book in y['books']], fetched_at) for y in record['year_books']]

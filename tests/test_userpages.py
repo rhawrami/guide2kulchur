@@ -1,12 +1,13 @@
 from datetime import datetime
 from pathlib import Path
+import re
 import unittest
 
 from bs4 import BeautifulSoup
 
 from guide2kulchur.engineer.recruits import FalseBardiya
 from guide2kulchur.pipeline.userpages import (
-    is_author_layout, parse_author_layout, parse_profile, parse_rating_distribution, parse_title, parse_updates, parse_year_in_books,
+    ACTIONS, is_author_layout, parse_author_layout, parse_profile, parse_rating_distribution, parse_title, parse_updates, parse_year_in_books,
     rating_distribution_url, updates_url, year_in_books_url)
 
 FIXTURES = Path(__file__).parent / 'fixtures'
@@ -82,7 +83,11 @@ class ProfileTests(unittest.TestCase):
 class UpdatesTests(unittest.TestCase):
     def test_events(self):
         events = {e['update_id']: e for e in parse_updates(read('user_updates.html'), 7)}
-        self.assertEqual(set(events), {'101', '102', '103', '104', '105', '106', '108', '109'})  # 107 is another user's
+        self.assertEqual(set(events), {'101', '102', '103', '104', '105', '106', '108', '109', '110', '111', '112', '113'})  # 107 is another user's
+        self.assertEqual((events['110']['action'], events['110']['shelf'], events['110']['book_id']),
+                         ('shelved', 'physical-tbr', '1010'))
+        self.assertEqual([events[i]['action'] for i in ('111', '112', '113')], ['liked_review', 'followed', 'liked_status'])
+        self.assertIsNone(events['111']['shelf'])
         self.assertEqual((events['108']['action'], events['108']['book_id']), ('did_not_finish', '1008'))
         self.assertEqual((events['109']['action'], events['109']['book_id']), ('voted', '1009'))
         rated = events['101']
@@ -97,6 +102,12 @@ class UpdatesTests(unittest.TestCase):
         self.assertEqual((events['105']['action'], events['105']['group_id']), ('joined_group', '77'))
         self.assertEqual((events['106']['action'], events['106']['event_at'], events['106']['phrase']),
                          ('other', None, 'did something new'))
+
+
+    def test_every_action_is_allowed_by_the_latest_check_constraint(self):
+        migrations = sorted((Path(__file__).parents[1] / 'db' / 'migrations').glob('*user_book_events*.sql'))
+        allowed = set(re.findall(r"'(\w+)'", migrations[-1].read_text().split('ADD CONSTRAINT', 1)[1]))
+        self.assertLessEqual({name for _, name in ACTIONS} | {'other'}, allowed)
 
 
 class YearAndDistributionTests(unittest.TestCase):

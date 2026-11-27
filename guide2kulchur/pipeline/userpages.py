@@ -225,6 +225,7 @@ def parse_profile(html):
 
 # Recent updates ------------------------------------------------------------------------
 
+_LIKED = r'^(and [\d,]+ other (people|person) )?liked '
 ACTIONS = [
     (r'^rated a book', 'rated'),
     (r'^is currently reading', 'currently_reading'),
@@ -239,6 +240,20 @@ ACTIONS = [
     (r'^did not finish', 'did_not_finish'),
     (r'^entered a giveaway', 'entered_giveaway'),
     (r'^voted for', 'voted'),             # Goodreads Choice Awards votes
+    (r'^is finished with', 'finished'),
+    (r'^is starting\b', 'started'),
+    (r'^is reading\b', 'currently_reading'),
+    (r'^marked as\b', 'shelved'),          # custom shelf, kept in `shelf`
+    # Social activity; "<user> and N other people liked ..." groups several likers in one row.
+    (_LIKED + r"(that\b|.*\b(status )?update\b)", 'liked_status'),
+    (_LIKED + r'.*\breview\b', 'liked_review'),
+    (_LIKED + r'a quote', 'liked_quote'),
+    (r'^(made a comment|commented on)', 'commented'),
+    (r'^is now following', 'followed'),
+    (r'^is now friends with', 'friended'),
+    (r'^shared [\d,]+ (highlights?|notes?)', 'shared_highlights'),
+    (r'^shared a quote', 'shared_quote'),
+    (r'^added a status update', 'status_update'),
 ]
 
 
@@ -284,6 +299,7 @@ def parse_updates(html, user_id):
         page = re.match(r'^is on page ' + _NUMBER, phrase)
         percent = re.match(r'^is (\d+)% done', phrase)
         group = action_node.find('a', href=re.compile(r'/group/show/\d+'))
+        shelf = re.match(r'^marked as (\S+)', phrase) if action == 'shelved' else None
         event = {
             'update_id': update_id, 'user_id': str(user_id), 'event_at': _event_time(row.get('data-timestamp')),
             'action': action, 'book_id': book['data-resource-id'] if book else None,
@@ -293,6 +309,7 @@ def parse_updates(html, user_id):
             'progress_page': _int(page.group(1)) if page else None,
             'progress_percent': int(percent.group(1)) if percent else None,
             'group_id': re.search(r'/group/show/(\d+)', group['href']).group(1) if group else None,
+            'shelf': shelf.group(1)[:100] if shelf else None,
             'has_text': False, 'phrase': phrase[:120] if action == 'other' else None,
         }
         events.append(event)
