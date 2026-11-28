@@ -25,6 +25,26 @@ class UserCountTests(unittest.TestCase):
         user._info_right = user._soup.find('div', class_='rightContainer')
         self.assertIsNone(user.get_follower_count())
 
+    def test_friends_sample_name_containing_friend(self):
+        from guide2kulchur.privateer.falsedmitry import FalseDmitry
+        entry = ('<div><div class="left"><div class="friendName"><a href="/user/show/{id}-x">{name}</a></div>'
+                 '{stats}</div></div>')
+        html = ('<div class="rightContainer"><div class="clearFloats bigBox">'
+                '<h2 class="brownBackground"><a>Example\'s Friends (1,234)</a></h2>'
+                '<div class="bigBoxContent containerWithHeaderContent">'
+                + entry.format(id=11, name='sydney friend', stats='681 books | 580 friends')
+                + entry.format(id=12, name='Two Books', stats='1,203 books | 1 friend')
+                + '</div></div></div>')
+        user = FalseDmitry()
+        user._soup = BeautifulSoup(html, 'lxml')
+        user._info_right = user._soup.find('div', class_='rightContainer')
+        self.assertEqual([(f['id'], f['num_books'], f['num_friends']) for f in user.get_friends_sample()],
+                         [('11', 681, 580), ('12', 1203, 1)])
+        self.assertEqual(user.get_friend_count(), 1234)
+        bardiya = FalseBardiya()
+        bardiya._soup, bardiya._info_right = user._soup, user._info_right
+        self.assertEqual(bardiya.get_friends_sample(), ['11', '12'])
+
     def test_pipeline_does_not_drop_active_users_with_grouped_counts(self):
         html = (Path(__file__).parent / 'fixtures/user.html').read_text()
         html = html.replace('123 ratings', '1,234 ratings').replace('12 reviews', '2,345 reviews')

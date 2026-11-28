@@ -423,14 +423,14 @@ class FalseDmitry:
                             usr_id = re.sub(r'^.*show\/|-.*$','',usr_id)
                             usr_name = usr_info.find('div',class_='friendName').find('a').text.strip()
                             
-                            usr_num_bks = re.findall(r'\d*\sbooks|\d*\sbook',usr_info.text.strip())[0]
-                            usr_num_bks = re.sub(r'\sbooks|\sbook','',usr_num_bks)
-                            usr_num_bks = int(usr_num_bks) if len(usr_num_bks) else None 
+                            # Last "<n> books | <n> friends" match: a friend's name may itself
+                            # contain "book"/"friend" (e.g. "sydney friend").
+                            usr_text = usr_info.text.strip()
+                            usr_num_bks = re.findall(r'(\d[\d,]*)\s+books?\b', usr_text)
+                            usr_num_bks = int(usr_num_bks[-1].replace(',', '')) if usr_num_bks else None
+                            usr_num_frnds = re.findall(r'(\d[\d,]*)\s+friends?\b', usr_text)
+                            usr_num_frnds = int(usr_num_frnds[-1].replace(',', '')) if usr_num_frnds else None
 
-                            usr_num_frnds = re.findall(r'\d*\sfriends|\d*\sfriend',usr_info.text.strip())[0]
-                            usr_num_frnds = re.sub(r'\sfriends|\sfriend','',usr_num_frnds)
-                            usr_num_frnds = int(usr_num_frnds)
-                            
                             usr_dat = {
                                 'id': usr_id,
                                 'name': usr_name,
